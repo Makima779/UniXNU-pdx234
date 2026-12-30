@@ -1,0 +1,12 @@
+#define ANDROID_INPUT_PATH "inputs/handset/Android.original.Image"
+#define UEFI_FD_INPUT_PATH "out/uefi-pdx234/SILICIUM_UEFI.fd"
+#define XNU_BUNDLE_INPUT_PATH "out/dual-package/payload.bundle"
+#define ANDROID_MEMORY_BYTES 0x3490000
+#define ANDROID_IMAGE_FLAGS 0xa
+#define ANDROID_IMAGE_BYTES 51165696
+#define ANDROID_IMAGE_CRC32 0x6d5666bb
+#define ANDROID_PAYLOAD_OFFSET 0x200000
+#define SPMI_CORE_BASE 0xc400000
+#define SPMI_OBSERVER_BASE 0xc440000
+#define FD_BASE 0xa7100000
+#define FD_SIZE 0x300000

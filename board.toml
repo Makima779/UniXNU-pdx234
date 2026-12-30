@@ -1,0 +1,73 @@
+schema_version = 2
+
+[board]
+name = "pdx234"
+soc = "SM8550"
+soc_source = "sm8550"
+os_profile = "ios-27.0.1-24A446-iphone14"
+kit = "pdx234"
+description = "Sony Xperia 1 V (PDX234 / XQ-DQ72): 16 KiB CPU + 4 KiB GPU/SMMU hybrid UniXNU port (B4r8)"
+
+[arch]
+# Native 16 KiB CPU page table mode with 4 KiB Adreno 740 GPU / SMMU hybrid mapping.
+# Legacy 4 KiB CPU snapshot remains tagged as v2-4k-final in the private dev tree.
+page_size = 16384
+gpu_page_size = 4096
+cpus = 8
+
+[kernel]
+defconfig = "pdx234_native27_probe_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/ios.config"]
+patch_series = [
+  "patches/xnu/series-16k.txt",
+  "patches/xnu/BootReset-pages.patch",
+  "patches/xnu/xnu-16k-start-cpacr-isb.patch",
+]
+archives = [
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "component:Adreno740",
+  "component:NativeUfs",
+]
+
+[device_tree]
+source = "board/dts/pdx234.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+overlay = "board/firmware/sony-overlay"
+dsc = "Platforms/Sony/pdx234Pkg/pdx234.dsc"
+patches = [
+  "patches/darwinboot/darwinboot-16k.patch",
+  "patches/darwinboot/darwinboot-dxe-log.patch",
+  "patches/darwinboot/darwinboot-sony-entry-bank.patch",
+]
+retained_fd_base = "0xa7100000"
+retained_fd_size = "0x300000"
+
+[payload]
+volume = "PDX234XNU"
+size_mib = 96
+loader = "firmware"
+title = "PDX234 16K (B4r8)"
+# Note: active PDX234 stage3 boot images carry unixnu.toml inside the FAT image
+# (verified by tools/pack_and_verify.py) without overriding --kernel-args.
+data_persist_gib = 48
+
+[payload.adt]
+expected_bytes = 14492
+# Placeholder only; supply your own unique value in local configuration.
+root_match_volume_uuid = "00000000-0000-0000-0000-000000000000"
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+"kern.vm_compressor" = 32
+
+[package]
+unixnu = "../UniXNU"
+boot_partition_bytes = 100663296
+
+[package.defconfig]
+"ios-27.0.1-24A446-iphone14" = "pdx234_native27_probe_defconfig"

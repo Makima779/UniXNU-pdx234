@@ -1,0 +1,976 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir_internal.hpp b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+index 2a6fb7b..6c39f34 100644
+--- a/cpp/air-to-nir/src/air_to_nir_internal.hpp
++++ b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+@@ -4,10 +4,14 @@
+ #include "air_to_nir/air_to_nir.hpp"
+ 
+ #ifdef NM_AIR_HAS_MESA
++#ifdef NM_MESA_NO_PACKED_ENUM
++/* Match local mesa-tu-ios27 libnir.a (built without HAVE_FUNC_ATTRIBUTE_PACKED). */
++#else
+ /* Match Mesa 85fda3b36405 release build ABI exactly (prevent PACKED/ENUM_PACKED struct drift!). */
+ #ifndef HAVE_FUNC_ATTRIBUTE_PACKED
+ #define HAVE_FUNC_ATTRIBUTE_PACKED 1
+ #endif
++#endif
+ #ifndef MESA_DEBUG
+ #define MESA_DEBUG 0
+ #endif
+@@ -35,8 +39,18 @@
+ #include "freedreno/ir3/ir3_nir.h"
+ #include "freedreno/ir3/ir3_shader.h"
+ #include "util/ralloc.h"
++#ifdef NM_MESA_NO_PACKED_ENUM
++static_assert(sizeof(nir_instr_type) == 4 &&
++              sizeof(nir_instr) == 40 &&
++              offsetof(nir_deref_instr, def) == 0x28 &&
++              offsetof(nir_deref_instr, deref_type) == 0x40 &&
++              offsetof(nir_deref_instr, modes) == 0x44 &&
++              offsetof(nir_deref_instr, type) == 0x48,
++              "NIR ABI must match mesa-tu-ios27 libnir.a!");
++#else
+ static_assert(sizeof(nir_instr_type) == 1, "ENUM_PACKED mismatch with Mesa libnir.a!");
+ #endif
++#endif
+ 
+ namespace nm::air {
+ 
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index a9f979b..33344b2 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -5,6 +5,9 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cmath>
++#ifndef INFINITY
++#define INFINITY (__builtin_inff())
++#endif
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+diff --git a/cpp/compiler-shim/src/compiler_shim.cpp b/cpp/compiler-shim/src/compiler_shim.cpp
+index 48b04df..9fb9da9 100644
+--- a/cpp/compiler-shim/src/compiler_shim.cpp
++++ b/cpp/compiler-shim/src/compiler_shim.cpp
+@@ -12,11 +12,15 @@
+ #ifndef HAVE_FUNC_ATTRIBUTE_UNUSED
+ #define HAVE_FUNC_ATTRIBUTE_UNUSED 1
+ #endif
++#ifdef NM_MESA_NO_PACKED_ENUM
++/* Match local mesa-tu-ios27 libnir.a (built without HAVE_FUNC_ATTRIBUTE_PACKED). */
++#else
+ #ifndef HAVE_FUNC_ATTRIBUTE_PACKED
+ /* Mesa's prebuilt libnir.a (Linux & macOS) is compiled with -DHAVE_FUNC_ATTRIBUTE_PACKED,
+  * making ENUM_PACKED enums (e.g. nir_instr_type) 1-byte wide. Must match on ALL targets (#192). */
+ #define HAVE_FUNC_ATTRIBUTE_PACKED 1
+ #endif
++#endif
+ #if defined(__APPLE__) || defined(__linux__)
+ #ifndef HAVE_PTHREAD
+ #define HAVE_PTHREAD 1
+@@ -51,8 +55,14 @@
+ #endif
+ #include "compiler/glsl_types.h"
+ #include "compiler/nir/nir.h"
++#ifdef NM_MESA_NO_PACKED_ENUM
++static_assert(sizeof(nir_instr_type) == 4 &&
++              sizeof(nir_instr) == 40,
++              "Mesa mesa-tu-ios27 libnir.a unpacked enum ABI mismatch");
++#else
+ static_assert(sizeof(nir_instr_type) == 1,
+               "Mesa libnir.a ENUM_PACKED ABI mismatch: define HAVE_FUNC_ATTRIBUTE_PACKED=1");
++#endif
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/spirv/nir_spirv.h"
+ #include "compiler/spirv/spirv_info.h"
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 508cc25..563bd69 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -146,8 +146,11 @@ bool a740_prefer_sysmem_1x_active(bool has_runtime_lrz) {
+     }();
+     if (sEnvState >= 0) return sEnvState != 0;
+ #if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++    // PDX234 (Adreno 740 / iOS 27): keep 1x linear IOSurface passes (e.g. MercuryPosterExtension
++    // 1096x2560 fmt=81 lay=0 ios=1) on GMEM; forcing SYSMEM 1x causes horizontal black line
++    // dropouts on Lock Screen wake animations.
+     (void)has_runtime_lrz;
+-    return true;
++    return false;
+ #else
+     return has_runtime_lrz;
+ #endif
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e35fd91..94232a8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4,6 +4,10 @@
+ // and C++ `pm4-a740` + `compiler-shim`. Strictly ZERO Vulkan / Turnip / legacy translation linkage.
+ 
+ #include <TargetConditionals.h>
++#include <math.h>
++#ifndef INFINITY
++#define INFINITY (__builtin_inff())
++#endif
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #if __has_include(<IOSurface/IOSurface.h>)
+@@ -88,11 +92,34 @@ static inline kern_return_t nm_v2_IORegistryEntryGetRegistryEntryID(io_registry_
+     static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IORegistryEntryGetRegistryEntryID"));
+     return fn ? fn(entry, entryID) : kIOReturnError;
+ }
++static inline kern_return_t nm_v2_IOConnectCallStructMethod(mach_port_t connection, uint32_t selector,
++                                                            const void *inputStruct, size_t inputStructCnt,
++                                                            void *outputStruct, size_t *outputStructCnt) {
++    using Fn = kern_return_t (*)(mach_port_t, uint32_t, const void *, size_t, void *, size_t *);
++    static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IOConnectCallStructMethod"));
++    return fn ? fn(connection, selector, inputStruct, inputStructCnt, outputStruct, outputStructCnt) : kIOReturnError;
++}
++static inline kern_return_t nm_v2_IOConnectMapMemory64(io_connect_t connect, uint32_t memoryType,
++                                                       task_port_t intoTask, mach_vm_address_t *atAddress,
++                                                       mach_vm_size_t *ofSize, uint32_t options) {
++    using Fn = kern_return_t (*)(io_connect_t, uint32_t, task_port_t, mach_vm_address_t *, mach_vm_size_t *, uint32_t);
++    static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IOConnectMapMemory64"));
++    return fn ? fn(connect, memoryType, intoTask, atAddress, ofSize, options) : kIOReturnError;
++}
++static inline kern_return_t nm_v2_IOConnectUnmapMemory64(io_connect_t connect, uint32_t memoryType,
++                                                         task_port_t fromTask, mach_vm_address_t atAddress) {
++    using Fn = kern_return_t (*)(io_connect_t, uint32_t, task_port_t, mach_vm_address_t);
++    static Fn fn = reinterpret_cast<Fn>(nm_v2_iokit_sym("IOConnectUnmapMemory64"));
++    return fn ? fn(connect, memoryType, fromTask, atAddress) : kIOReturnError;
++}
+ #define IOObjectRetain nm_v2_IOObjectRetain
+ #define IOObjectRelease nm_v2_IOObjectRelease
+ #define IOServiceOpen nm_v2_IOServiceOpen
+ #define IOServiceClose nm_v2_IOServiceClose
+ #define IOConnectCallScalarMethod nm_v2_IOConnectCallScalarMethod
++#define IOConnectCallStructMethod nm_v2_IOConnectCallStructMethod
++#define IOConnectMapMemory64 nm_v2_IOConnectMapMemory64
++#define IOConnectUnmapMemory64 nm_v2_IOConnectUnmapMemory64
+ #define IORegistryEntryGetRegistryEntryID nm_v2_IORegistryEntryGetRegistryEntryID
+ #endif
+ #if TARGET_OS_OSX && __has_include(<mach/mach_vm.h>)
+@@ -804,6 +831,12 @@ static const char *nm_v2_system_air_cache_dir(void) {
+         return nullptr;
+     }
+     static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
++    // PDX234 NM-R33 c3: negative-cache missing system cache dirs for 30 s to avoid per-compile access() storms.
++    static std::atomic<uint64_t> sNextProbeNs{0};
++    struct timespec ts{};
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    const uint64_t nowNs = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++    if (nowNs < sNextProbeNs.load(std::memory_order_relaxed)) return nullptr;
+     if (access(kSysCachePath, R_OK | X_OK) == 0) {
+         sState.store(1, std::memory_order_release);
+         return kSysCachePath;
+@@ -815,6 +848,7 @@ static const char *nm_v2_system_air_cache_dir(void) {
+         return kIosSysCachePath;
+     }
+ #endif
++    sNextProbeNs.store(nowNs + 30000000000ull, std::memory_order_relaxed);
+     return nullptr;
+ }
+ #endif
+@@ -1149,7 +1183,13 @@ static inline void nm_v2_default_gpu_priorities_for_chip(bool isCompositor,
+                                                          uint32_t *outFg,
+                                                          uint32_t *outBg) {
+     if (outFg) *outFg = isCompositor ? 0u : ((chipId == NM_ADRENO750_CHIP_ID) ? 2u : 1u);
++#if TARGET_OS_IPHONE
++    // iOS 27 RenderBox (SpringBoard/PosterBoard) checks -[MTLCommandQueue getBackgroundGPUPriority]
++    // and aborts GPU rendering (missing Lock Screen Liquid Glass clock) on 3 (Disabled). Use 2 (Low, Ring 1).
++    if (outBg) *outBg = isCompositor ? 0u : 2u;
++#else
+     if (outBg) *outBg = isCompositor ? 0u : 3u;
++#endif
+ }
+ static inline void nm_v2_default_gpu_priorities(bool isCompositor,
+                                                 uint32_t *outFg,
+@@ -1209,11 +1249,7 @@ static inline BOOL nm_v2_ios_feature_sets_enabled(uint32_t chipId) {
+     if (chipId == NM_ADRENO750_CHIP_ID) {
+         return YES;
+     }
+-#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+-    return YES;
+-#else
+     return NO;
+-#endif
+ }
+ 
+ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
+@@ -1619,7 +1655,11 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+     const char *prog = getprogname();
+     const bool isCompositor =
+         (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
++#if TARGET_OS_IPHONE
++    uint32_t fgPrio = 1u, bgPrio = 2u;
++#else
+     uint32_t fgPrio = 1u, bgPrio = 3u;
++#endif
+     nm_v2_default_gpu_priorities_for_chip(isCompositor, chipId, &fgPrio, &bgPrio);
+     (void)nm_v2_device_set_priority(_dev, fgPrio, bgPrio);
+     return self;
+@@ -1696,9 +1736,14 @@ static BOOL nm_check_publish_marker(void) {
+         return YES;
+     }
+     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
++#if TARGET_OS_IPHONE
++    // .../addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal (flat iOS bundle layout)
++    NSString *bundleDir = [exePath stringByDeletingLastPathComponent];
++#else
+     // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+     NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
+         stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
++#endif
+     NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
+     NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+     if (access(marker.fileSystemRepresentation, F_OK) == 0) {
+@@ -9401,6 +9446,11 @@ static mach_port_t nm_v2_iosurface_create_mach_port_no_usecount(IOSurfaceRef sur
+ }
+ 
+ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
++#if TARGET_OS_IPHONE
++    // PDX234 iOS 27 uses the NativeAdreno 0x4147 user client exclusively.
++    (void)st;
++    return 0;
++#else
+     if (!st || !st->_acceleratorPort) return 0;
+     NMV2UnfairGuard guard(&st->_glSurfaceLock);
+     if (st->_glSurfaceConnect) return st->_glSurfaceConnect;
+@@ -9409,6 +9459,7 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
+         st->_glSurfaceConnect = conn;
+     }
+     return st->_glSurfaceConnect;
++#endif
+ }
+ 
+ @interface NMV2GLDrawable : NSObject {
+@@ -12741,6 +12792,18 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture
+ // Detect direct writes to non-swapchain linear IOSurfaces so the compositor waits for GPU
+ // retirement + cache invalidation before signaling scheduled/returning.
+ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex) {
++#if !TARGET_OS_OSX
++    // PDX234 iOS 27 (NM-R74 Goal 2): backboardd renders its display scanout swapchain
++    // directly to a linear BGRA IOSurface without calling presentDrawable:. Treating it as
++    // a macOS WindowServer screencapture surface triggers nm_v2_wait_fence on every frame,
++    // serializing CPU and GPU (done < v) and inflating pages 1-beat misses (+75%).
++    // Keep capture-sync active for replayd only (or explicit opt-in via env for A/B).
++    static const bool sEnableIosCapSync = []() {
++        const char *e = getenv("NATIVE_METAL_ENABLE_IOS_CAPTURE_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    if (!sEnableIosCapSync && !nm_v2_is_replayd_proc()) return NO;
++#endif
+     if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
+     static const bool sDisableCaptureSync = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
+@@ -13109,6 +13172,14 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
+         }
+     }
+     _contentsTouched.store(true, std::memory_order_release);
++    if (_iosurfaceRoot && res.cpu_ptr) {
++        NMV2DeviceState *st = nm_v2_state(_device);
++        if (st && st->_directCommitLock) {
++            [st->_directCommitLock lock];
++            _iosurfaceRoot->_cpuMappedDirectly.store(true, std::memory_order_release);
++            [st->_directCommitLock unlock];
++        }
++    }
+     if (_isHostImport && res.token_id != 0) {
+         NMV2DeviceState *st = nm_v2_state(_device);
+         const uint64_t curEpoch = st ? (st->_cpuDirtyEpoch.load(std::memory_order_acquire) + 1ULL) : 0ULL;
+@@ -17390,7 +17461,12 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+     const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
+     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE) return nil;
++    if (fmt == NM_FMT_NONE) {
++        nm_v2_diag_logf("_newHeapTextureWithDescriptor: -> nil (unmapped_fmt mtlFmt=%llu %lux%lu)",
++                        (unsigned long long)desc.pixelFormat,
++                        (unsigned long)desc.width, (unsigned long)desc.height);
++        return nil;
++    }
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+     const BOOL is3D = (desc.textureType == MTLTextureType3D);
+     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
+@@ -23244,7 +23320,11 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+     if (!self) return nil;
+     _maxCommandBufferCount = 64;
+     _gpuPriority = 1; // Normal default (overridden by chip-aware -newCommandQueue)
++#if TARGET_OS_IPHONE
++    _bgPriority = 2;  // Low (Ring 1); iOS 27 RenderBox rejects 3 (Disabled)
++#else
+     _bgPriority = 3;  // Disabled/background (Ring 1)
++#endif
+     _executionEnabled = YES;
+     _queueCond = [[NSCondition alloc] init];
+     _enqueuedOrder = [[NSMutableArray alloc] init];
+@@ -34362,6 +34442,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
+        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
++    if (threadgroupsPerGrid.width == 0 || threadgroupsPerGrid.height == 0 || threadgroupsPerGrid.depth == 0 ||
++        threadsPerThreadgroup.width == 0 || threadsPerThreadgroup.height == 0 ||
++        threadsPerThreadgroup.depth == 0) {
++        return;
++    }
+     [self _dispatchInternalWithGrid:threadgroupsPerGrid
+                   nonUniformThreads:MTLSizeMake(0, 0, 0)
+                      indirectBuffer:nil
+@@ -34786,12 +34871,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             }
+         }
+     }
+-    [self memoryBarrierWithScope:(allColorAttachments ? MTLBarrierScopeRenderTargets : MTLBarrierScopeBuffers)
++    static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
++    [self memoryBarrierWithScope:(allColorAttachments ? kNMV2BarrierScopeRenderTargets : MTLBarrierScopeBuffers)
+                      afterStages:after
+                     beforeStages:before];
+ }
+ - (void)textureBarrier {
+-    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
++    static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
++    [self memoryBarrierWithScope:kNMV2BarrierScopeRenderTargets
+                      afterStages:MTLRenderStageFragment
+                     beforeStages:MTLRenderStageFragment];
+ }
+@@ -38291,7 +38378,12 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
+ }
+ - (void)textureBarrier {
+-    [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
++    static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e memoryBarrierWithScope:kNMV2BarrierScopeRenderTargets
++                      afterStages:MTLRenderStageFragment
++                     beforeStages:MTLRenderStageFragment];
++    }];
+ }
+ - (void)endEncoding {
+     _ended = YES;
+@@ -38727,7 +38819,13 @@ static inline Class nm_v2_device_superclass(void) {
+ - (BOOL)supportsSRGBwrites { return YES; }
+ - (BOOL)supportsBGR10A2 { return YES; }
+ - (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }
++#if !TARGET_OS_OSX
++// PDX234 iOS 27: nm_v2_map_mtl_pixel_format does not map extended YUV (500..508/542).
++// (supportsExtendedXR10Formats is already NO on !TARGET_OS_OSX via upstream NM_V2_ADVERTISE_EXTENDED_XR10.)
++- (BOOL)supportsExtendedYUVFormats { return NO; }
++#else
+ - (BOOL)supportsExtendedYUVFormats { return YES; }
++#endif
+ - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+ - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+ - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
+@@ -39005,6 +39103,14 @@ static inline Class nm_v2_device_superclass(void) {
+         case MTLGPUFamilyMac2:
+             return YES;
+         case MTLGPUFamilyMetal3: {
++#if !TARGET_OS_OSX
++            // PDX234 iOS 27 (Adreno 740): honest default NO matching verified #65 baseline
++            // (consistent with Apple1..4 = NO on iOS 27). Opt-in via NM_V2_ENABLE_METAL3_FAMILY=1.
++            static const BOOL sEnableMetal3 = []() {
++                const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
++                return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++            }();
++#else
+             // OPD2404 / Adreno 750 verified baseline advertises Metal3 by default; allow opt-out via
+             // NM_V2_ENABLE_METAL3_FAMILY=0 or NM_V2_DISABLE_METAL3_FAMILY=1 for debugging.
+             static const BOOL sEnableMetal3 = []() {
+@@ -39014,15 +39120,24 @@ static inline Class nm_v2_device_superclass(void) {
+                 if (e && e[0] != '\0' && e[0] == '0') return NO;
+                 return YES;
+             }();
++#endif
+             return sEnableMetal3;
+         }
+ #if !TARGET_OS_OSX
+-        // iOS/iPadOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
+-        // extensions require Apple1..3.
++        // PDX234 iOS 27 (24A446): do NOT claim Apple1..3 families — reporting Apple1..3 causes
++        // RenderBox/QuartzCore (WidgetRenderer_Default, Lock Screen glass clock, backboardd) to
++        // allocate Apple-private mtlFmt=542 IOSurfaces (unsupported by Adreno -> nil texture /
++        // missing widgets & clock). Keep honest NO matching verified #65 baseline; allow opt-in
++        // via NM_V2_ENABLE_IOS_APPLE_FAMILY=1 for debugging.
+         case MTLGPUFamilyApple1:
+         case MTLGPUFamilyApple2:
+-        case MTLGPUFamilyApple3:
+-            return YES;
++        case MTLGPUFamilyApple3: {
++            static const BOOL sIosApple = []() {
++                const char *e = getenv("NM_V2_ENABLE_IOS_APPLE_FAMILY");
++                return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++            }();
++            return sIosApple;
++        }
+ #else
+         case MTLGPUFamilyApple3: {
+             // In WindowServer, QuartzCore's `CA::OGL::new_metal_context` checks `supportsFamily:Apple3`
+@@ -39042,14 +39157,19 @@ static inline Class nm_v2_device_superclass(void) {
+         }
+ #endif
+         case MTLGPUFamilyApple4: {
+-            // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
+-            // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
+-            // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls
+-            // back to PingPong multi-pass render encoders (~168 renderEnc/f and ~91 heapTex/f in
+-            // Weather / Liquid Glass); with Apple4=YES it uses explicit compute imageblock shaders
+-            // (`BlurStateCompute`, `backdrop_capture_compute_tile_lp{h,f}`, `variable_blur_*_compute`)
+-            // while `supportsTileShaders` stays NO. Scoped strictly to WindowServer so other apps
+-            // never assume unsupported render-pass tile shaders.
++#if !TARGET_OS_OSX
++            // PDX234 iOS 27 (NM-R83): upstream PR #84 placed macOS WindowServer Apple4=YES outside
++            // `#if TARGET_OS_OSX`, leaking Apple4=YES into iOS 27 backboardd (with Apple1..3=NO).
++            // On iOS 27 QuartzCore that triggers BlurStateCompute / backdrop_capture_compute_tile
++            // dispatches that fail `nm_pm4_a740_emit_batch_inprocess` (op=11 status=-1) on ~45% of
++            // backboardd frames, turning Lock Screen / Spotlight / Dock / transition blur black/white.
++            // Keep honest NO on iOS 27 (opt-in via NM_V2_ENABLE_IOS_APPLE4=1).
++            static const BOOL sIosApple4 = []() {
++                const char *e = getenv("NM_V2_ENABLE_IOS_APPLE4");
++                return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++            }();
++            return sIosApple4;
++#else
+             static const BOOL sWsApple4 = []() {
+                 if (!nm_v2_is_window_server_proc()) return NO;
+                 const char *dis = getenv("NM_V2_DISABLE_WS_APPLE4");
+@@ -39058,6 +39178,7 @@ static inline Class nm_v2_device_superclass(void) {
+                 return YES;
+             }();
+             return sWsApple4;
++#endif
+         }
+         default: {
+             static const int sTestAppleFam = []() {
+@@ -39305,7 +39426,11 @@ static inline Class nm_v2_device_superclass(void) {
+         return nil;
+     }
+     const BOOL wantRo = ((options & (1UL << 24)) != 0);
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
+     const BOOL isManaged = ((options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged);
++#else
++    const BOOL isManaged = NO;
++#endif
+     int32_t rootRc = NM_V2_OK;
+     NMV2NoCopyImportRoot *root = [st _acquireNoCopyRootForDevice:(id<MTLDevice>)self
+                                                         pageBase:pageBase
+@@ -40548,6 +40673,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     }
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE || nm_v2_is_bc_format(fmt) != 0u) {
++        if (fmt == NM_FMT_NONE) {
++            nm_v2_log_nil_tex("copyIOSurfaceSharedTextureProperties:", "unmapped_fmt", desc, fmt, 0);
++        }
+         return nil;
+     }
+     const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
+@@ -46848,6 +46976,392 @@ static Class nm_v2_metal_device_class(void) {
+     return deviceCls;
+ }
+ 
++#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++namespace nm_v2_scanout {
++
++static constexpr uint32_t kHandoffOpenType = 0x4148u; // 'AH'
++static constexpr uint32_t kHandoffBase = 0x7000u;
++static constexpr uint32_t kScanoutMemType = 0x5343u;  // 'SC'
++static constexpr uint32_t kTunnelMagic = 0x4e544e4cu; // 'NTNL'
++static constexpr uint32_t kProbeMethod = 0xffffffffu;
++static constexpr uint32_t kMaxProbeSelector = 256u;
++static constexpr uint32_t kNgpVersion = 1u;
++static constexpr uint32_t kNgpBgrx8888 = 1u;
++static constexpr uint32_t kNgpMethodMode = 0u;
++static constexpr uint32_t kNgpMethodWaitSwap = 2u;
++static constexpr uint32_t kNgpMethodCompleteSwap = 3u;
++static constexpr uint32_t kIoMapAnywhereInhibitCache = 0x101u; // kIOMapAnywhere | kIOMapInhibitCache
++static constexpr uint32_t kIoReturnTimeout = 0xe00002d6u;
++static constexpr uint32_t kIoReturnError = 0xe00002bcu;
++static constexpr unsigned kSourceCacheSlots = 4u;
++
++struct NGPMode {
++    uint32_t version;
++    uint32_t format;
++    uint64_t width;
++    uint64_t height;
++    uint64_t stride;
++    uint64_t bytes;
++};
++
++struct NGPWait {
++    uint64_t timeout_ms;
++};
++
++struct NGPSwap {
++    uint64_t sequence;
++    uint64_t address;
++    uint64_t bytes;
++    uint64_t stride;
++    uint32_t width;
++    uint32_t height;
++    uint32_t format;
++    uint32_t reserved;
++};
++
++struct NGPComplete {
++    uint64_t sequence;
++    uint32_t status;
++    uint32_t reserved;
++};
++
++static_assert(sizeof(NGPMode) == 40 && sizeof(NGPWait) == 8 &&
++              sizeof(NGPSwap) == 48 && sizeof(NGPComplete) == 16,
++              "NativeGOPWire ABI size mismatch");
++
++struct SourceSlot {
++    uint32_t mapping = 0u;
++    uint64_t address = 0ULL;
++    size_t bytes = 0u;
++    uint64_t used = 0ULL;
++    __strong id<MTLBuffer> buffer = nil;
++};
++
++struct ThreadArgs {
++    void *retainedDevice = nullptr;
++    io_service_t acceleratorPort = IO_OBJECT_NULL;
++};
++
++static kern_return_t callHandoff(io_connect_t conn,
++                                 uint32_t selector,
++                                 uint32_t op,
++                                 const void *inBuf,
++                                 size_t inSize,
++                                 void *outBuf,
++                                 size_t outSize) {
++    if (inSize > 120u) return kIOReturnBadArgument;
++    uint8_t tunnel[128];
++    const uint32_t magic = kTunnelMagic;
++    const uint32_t method = kHandoffBase + op;
++    memcpy(tunnel, &magic, 4u);
++    memcpy(tunnel + 4u, &method, 4u);
++    if (inSize > 0u && inBuf) {
++        memcpy(tunnel + 8u, inBuf, inSize);
++    }
++    size_t outCnt = outSize;
++    kern_return_t kr = IOConnectCallStructMethod(
++        conn, selector, tunnel, 8u + inSize,
++        outSize ? outBuf : nullptr, outSize ? &outCnt : nullptr);
++    if (kr != KERN_SUCCESS) return kr;
++    if (outSize > 0u && outCnt != outSize) return kIOReturnBadArgument;
++    return KERN_SUCCESS;
++}
++
++static BOOL probeTunnelSelector(io_connect_t conn, uint32_t *outSelector) {
++    uint32_t probe[2] = { kTunnelMagic, kProbeMethod };
++    for (uint32_t sel = 0u; sel < kMaxProbeSelector; ++sel) {
++        if (IOConnectCallStructMethod(conn, sel, probe, sizeof(probe), nullptr, nullptr) == KERN_SUCCESS) {
++            *outSelector = sel;
++            return YES;
++        }
++    }
++    return NO;
++}
++
++static id<MTLBuffer> acquireSourceBuffer(id<MTLDevice> device,
++                                         SourceSlot slots[kSourceCacheSlots],
++                                         uint64_t *uses,
++                                         uint32_t mapping,
++                                         uint64_t address,
++                                         size_t alignedBytes) {
++    if (mapping == 0u) {
++        return [device newBufferWithBytesNoCopy:(void *)(uintptr_t)address
++                                         length:alignedBytes
++                                        options:MTLResourceStorageModeShared
++                                    deallocator:nil];
++    }
++    unsigned victim = 0u;
++    for (unsigned i = 0u; i < kSourceCacheSlots; ++i) {
++        SourceSlot &s = slots[i];
++        if (s.buffer && s.mapping == mapping && s.address == address && s.bytes == alignedBytes) {
++            s.used = ++(*uses);
++            return s.buffer;
++        }
++        if (!slots[i].buffer || (slots[victim].buffer && slots[i].used < slots[victim].used)) {
++            victim = i;
++        }
++    }
++    id<MTLBuffer> fresh = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)address
++                                                    length:alignedBytes
++                                                   options:MTLResourceStorageModeShared
++                                               deallocator:nil];
++    if (fresh) {
++        slots[victim].mapping = mapping;
++        slots[victim].address = address;
++        slots[victim].bytes = alignedBytes;
++        slots[victim].used = ++(*uses);
++        slots[victim].buffer = fresh;
++    }
++    return fresh;
++}
++
++static void *handoffThreadMain(void *rawArgs) {
++    pthread_setname_np("org.blu-sharky.NativeAdrenoMetalV2.scanout-handoff");
++
++    ThreadArgs *args = static_cast<ThreadArgs *>(rawArgs);
++    id<MTLDevice> device = (__bridge_transfer id<MTLDevice>)args->retainedDevice;
++    io_service_t port = args->acceleratorPort;
++    delete args;
++
++    io_connect_t conn = IO_OBJECT_NULL;
++    mach_vm_address_t scanoutAddr = 0ULL;
++    mach_vm_size_t scanoutLen = 0ULL;
++    BOOL scanoutMapped = NO;
++
++    @autoreleasepool {
++        kern_return_t kr = IOServiceOpen(port, mach_task_self(), kHandoffOpenType, &conn);
++        if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
++            nm_v2_oslog_err("scanout-handoff: IOServiceOpen(0x4148) failed kr=0x%x", (unsigned)kr);
++            goto cleanup;
++        }
++        uint32_t selector = 0u;
++        if (!probeTunnelSelector(conn, &selector)) {
++            nm_v2_oslog_err("scanout-handoff: no admitted tunnel selector in 0..255");
++            goto cleanup;
++        }
++        NGPMode mode{};
++        kr = callHandoff(conn, selector, kNgpMethodMode, nullptr, 0u, &mode, sizeof(mode));
++        if (kr != KERN_SUCCESS ||
++            mode.version != kNgpVersion ||
++            mode.format != kNgpBgrx8888 ||
++            mode.width == 0ULL || mode.height == 0ULL ||
++            mode.stride < mode.width * 4ULL ||
++            mode.bytes < mode.stride * mode.height) {
++            nm_v2_oslog_err("scanout-handoff: NGP_METHOD_MODE refused kr=0x%x ver=%u fmt=%u %llux%llu",
++                            (unsigned)kr, mode.version, mode.format,
++                            (unsigned long long)mode.width, (unsigned long long)mode.height);
++            goto cleanup;
++        }
++        kr = IOConnectMapMemory64(conn, kScanoutMemType, mach_task_self(),
++                                  &scanoutAddr, &scanoutLen, kIoMapAnywhereInhibitCache);
++        if (kr != KERN_SUCCESS || scanoutAddr == 0ULL || scanoutLen < mode.bytes) {
++            nm_v2_oslog_err("scanout-handoff: map 0x5343 failed kr=0x%x addr=0x%llx len=%llu need=%llu",
++                            (unsigned)kr, (unsigned long long)scanoutAddr,
++                            (unsigned long long)scanoutLen, (unsigned long long)mode.bytes);
++            if (kr == KERN_SUCCESS && scanoutAddr != 0ULL) {
++                IOConnectUnmapMemory64(conn, kScanoutMemType, mach_task_self(), scanoutAddr);
++            }
++            goto cleanup;
++        }
++        scanoutMapped = YES;
++
++        const size_t page = (size_t)nm_v2_import_page_size();
++        const size_t targetBytes = (size_t)((mode.bytes + page - 1u) & ~(page - 1u));
++        if (targetBytes == 0u || (mach_vm_size_t)targetBytes > scanoutLen) {
++            nm_v2_oslog_err("scanout-handoff: targetBytes=%zu exceeds scanoutLen=%llu",
++                            targetBytes, (unsigned long long)scanoutLen);
++            goto cleanup;
++        }
++        id<MTLCommandQueue> queue = [device newCommandQueue];
++        id<MTLBuffer> target = queue
++            ? [device newBufferWithBytesNoCopy:(void *)(uintptr_t)scanoutAddr
++                                        length:targetBytes
++                                       options:MTLResourceStorageModeShared
++                                   deallocator:nil]
++            : nil;
++        if (!queue || !target) {
++            nm_v2_oslog_err("scanout-handoff: queue=%p target=%p creation failed", queue, target);
++            target = nil;
++            queue = nil;
++            goto cleanup;
++        }
++
++        nm_v2_oslog_err("scanout-handoff: active sel=%u %llux%llu stride=%llu bytes=%zu",
++                        selector, (unsigned long long)mode.width, (unsigned long long)mode.height,
++                        (unsigned long long)mode.stride, targetBytes);
++
++        SourceSlot sources[kSourceCacheSlots];
++        uint64_t uses = 0ULL;
++
++        for (;;) {
++            @autoreleasepool {
++                NGPWait waitReq = { 250ULL };
++                NGPSwap swap{};
++                kern_return_t wkr = callHandoff(conn, selector, kNgpMethodWaitSwap,
++                                                &waitReq, sizeof(waitReq),
++                                                &swap, sizeof(swap));
++                if (wkr != KERN_SUCCESS) {
++                    if ((uint32_t)wkr == kIoReturnTimeout) {
++                        continue;
++                    }
++                    nm_v2_oslog_err("scanout-handoff: WAIT_SWAP exited kr=0x%x", (unsigned)wkr);
++                    break;
++                }
++
++                BOOL copyOk = NO;
++                const size_t rowBytes = (size_t)swap.width * 4u;
++                const size_t alignedSrcBytes = (size_t)((swap.bytes + page - 1u) & ~(page - 1u));
++                const BOOL validSwap =
++                    (swap.format == kNgpBgrx8888) &&
++                    (swap.address != 0ULL) &&
++                    ((swap.address & (uint64_t)(page - 1u)) == 0ULL) &&
++                    (swap.bytes != 0ULL) &&
++                    (alignedSrcBytes >= swap.bytes) &&
++                    (swap.width == (uint32_t)mode.width) &&
++                    (swap.height == (uint32_t)mode.height) &&
++                    (swap.stride >= rowBytes) &&
++                    ((swap.stride & 3ULL) == 0ULL) &&
++                    ((mode.stride & 3ULL) == 0ULL) &&
++                    ((size_t)swap.height <= swap.bytes / (size_t)swap.stride) &&
++                    ((size_t)swap.stride * (size_t)(swap.height - 1u) + rowBytes <= swap.bytes);
++
++                if (validSwap) {
++                    id<MTLBuffer> srcBuf = acquireSourceBuffer(
++                        device, sources, &uses, swap.reserved, swap.address, alignedSrcBytes);
++                    if (srcBuf) {
++                        id<MTLCommandBuffer> cmd = [queue commandBuffer];
++                        id<MTLBlitCommandEncoder> blit = cmd ? [cmd blitCommandEncoder] : nil;
++                        if (blit) {
++                            BOOL encoded = NO;
++                            if (swap.stride == mode.stride) {
++                                const NSUInteger copySize =
++                                    (NSUInteger)((size_t)swap.stride * (size_t)(swap.height - 1u) + rowBytes);
++                                [blit copyFromBuffer:srcBuf
++                                        sourceOffset:0
++                                            toBuffer:target
++                                   destinationOffset:0
++                                                size:copySize];
++                                encoded = YES;
++                            } else {
++                                const NSUInteger align =
++                                    [device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
++                                if (align > 0u && (swap.stride % align) == 0u) {
++                                    Class tdCls = objc_getClass("MTLTextureDescriptor");
++                                    MTLTextureDescriptor *td = tdCls
++                                        ? [tdCls texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                              width:swap.width
++                                                                             height:swap.height
++                                                                          mipmapped:NO]
++                                        : nil;
++                                    if (td) {
++                                        td.storageMode = MTLStorageModeShared;
++                                        td.usage = MTLTextureUsageShaderRead;
++                                    }
++                                    id<MTLTexture> tex = td
++                                        ? [srcBuf newTextureWithDescriptor:td
++                                                                    offset:0
++                                                               bytesPerRow:(NSUInteger)swap.stride]
++                                        : nil;
++                                    if (tex) {
++                                        [blit copyFromTexture:tex
++                                                  sourceSlice:0
++                                                  sourceLevel:0
++                                                 sourceOrigin:MTLOriginMake(0, 0, 0)
++                                                   sourceSize:MTLSizeMake(swap.width, swap.height, 1)
++                                                     toBuffer:target
++                                            destinationOffset:0
++                                       destinationBytesPerRow:(NSUInteger)mode.stride
++                                     destinationBytesPerImage:(NSUInteger)(mode.stride * (uint64_t)swap.height)];
++                                        encoded = YES;
++                                    }
++                                }
++                                if (!encoded) {
++                                    for (uint32_t y = 0u; y < swap.height; ++y) {
++                                        [blit copyFromBuffer:srcBuf
++                                                sourceOffset:(NSUInteger)((uint64_t)y * swap.stride)
++                                                    toBuffer:target
++                                           destinationOffset:(NSUInteger)((uint64_t)y * mode.stride)
++                                                        size:(NSUInteger)rowBytes];
++                                    }
++                                    encoded = YES;
++                                }
++                            }
++                            [blit endEncoding];
++                            if (encoded) {
++                                [cmd commit];
++                                [cmd waitUntilCompleted];
++                                copyOk = (cmd.status == MTLCommandBufferStatusCompleted);
++                            }
++                        }
++                    }
++                }
++
++                NGPComplete done = { swap.sequence, copyOk ? 0u : kIoReturnError, 0u };
++                kern_return_t ckr = callHandoff(conn, selector, kNgpMethodCompleteSwap,
++                                                &done, sizeof(done), nullptr, 0u);
++                if (ckr != KERN_SUCCESS) {
++                    nm_v2_oslog_err("scanout-handoff: COMPLETE_SWAP exited kr=0x%x", (unsigned)ckr);
++                    break;
++                }
++            }
++        }
++
++        for (unsigned i = 0u; i < kSourceCacheSlots; ++i) {
++            sources[i].buffer = nil;
++        }
++        target = nil;
++        queue = nil;
++    }
++
++cleanup:
++    if (scanoutMapped && conn != IO_OBJECT_NULL && scanoutAddr != 0ULL) {
++        IOConnectUnmapMemory64(conn, kScanoutMemType, mach_task_self(), scanoutAddr);
++    }
++    if (conn != IO_OBJECT_NULL) {
++        IOServiceClose(conn);
++    }
++    if (port != IO_OBJECT_NULL) {
++        IOObjectRelease(port);
++    }
++    device = nil;
++    return nullptr;
++}
++
++static void maybeStartForBackboardd(id<MTLDevice> device, io_service_t acceleratorPort) {
++    if (!device || acceleratorPort == IO_OBJECT_NULL) return;
++    if (const char *disable = getenv("NM_V2_DISABLE_SCANOUT_HANDOFF")) {
++        if (disable[0] == '1') return;
++    }
++    const char *prog = getprogname();
++    if (!prog || strcmp(prog, "backboardd") != 0) return;
++
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        IOObjectRetain(acceleratorPort);
++        ThreadArgs *args = new ThreadArgs();
++        args->retainedDevice = (__bridge_retained void *)device;
++        args->acceleratorPort = acceleratorPort;
++
++        pthread_attr_t attr;
++        pthread_attr_init(&attr);
++        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
++        pthread_t tid{};
++        int rc = pthread_create(&tid, &attr, handoffThreadMain, args);
++        pthread_attr_destroy(&attr);
++        if (rc != 0) {
++            nm_v2_oslog_err("scanout-handoff: pthread_create failed rc=%d", rc);
++            id<MTLDevice> drop = (__bridge_transfer id<MTLDevice>)args->retainedDevice;
++            (void)drop;
++            IOObjectRelease(args->acceleratorPort);
++            delete args;
++        }
++    });
++}
++
++} // namespace nm_v2_scanout
++#endif
++
+ @implementation NativeAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -46882,6 +47396,11 @@ static Class nm_v2_metal_device_class(void) {
+     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     nm_v2_fill_base_limits(deviceObj);
++#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++    if (deviceObj) {
++        nm_v2_scanout::maybeStartForBackboardd((id<MTLDevice>)deviceObj, port);
++    }
++#endif
+     return (NativeAdrenoMetalDevice *)deviceObj;
+ }
+ @end
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index a5be5f6..50cfc5e 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -1077,6 +1077,32 @@ fn exact_rect_color_store_ok(check: &GmemAttachmentCheck<'_>, samples: u32, rend
+         && desc.gpu_addr.size_bytes >= min_bytes
+ }
+ 
++/// A loaded 1x linear colour attachment reads complete 16x4 blocks from memory. Imported
++/// surfaces (e.g. PDX234 1096x2560 BGRA IOSurfaces with stride >= 4416) may use GMEM without
++/// backend approval when their physical backing covers those aligned 16x4 blocks in full.
++fn padded_color_load_ok(check: &GmemAttachmentCheck<'_>, samples: u32, render_w: u32, render_h: u32) -> bool {
++    let desc = check.desc;
++    if !check.is_color || !check.needs_load || samples != 1 || desc.layout != ImageLayout::Linear as u16 {
++        return false;
++    }
++    let cpp = bytes_per_pixel_gmem(desc.pixel_format);
++    let aligned_w = (u64::from(render_w) + 15) & !15;
++    let aligned_h = (u64::from(render_h) + 3) & !3;
++    let min_stride = aligned_w.saturating_mul(u64::from(cpp));
++    let min_size = u64::from(desc.stride_bytes).saturating_mul(aligned_h);
++    cpp > 0
++        && render_w > 0
++        && render_h > 0
++        && desc.width >= render_w
++        && desc.height >= render_h
++        && desc.gpu_addr.va != 0
++        && (desc.gpu_addr.va & 63) == 0
++        && desc.stride_bytes != 0
++        && (desc.stride_bytes & 63) == 0
++        && u64::from(desc.stride_bytes) >= min_stride
++        && desc.gpu_addr.size_bytes >= min_size
++}
++
+ /// Full Phase 3 Layer 2/5/7 GMEM vs SYSMEM decision supporting Multi-MRT `1..=8` and per-MRT
+ /// optional 1x MSAA resolve targets (`BLIT_EVENT_STORE` or Mesa `store_cp_blit`), matching
+ /// `nm_a740_plan_gmem_tiles_mrt` bit-for-bit.
+@@ -1260,6 +1286,7 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
+         };
+         if !fast_gmem_ok
+             && !exact_rect_color_store_ok(check, samples, render_w, render_h)
++            && !padded_color_load_ok(check, samples, render_w, render_h)
+         {
+             return RenderModeDecision::Sysmem {
+                 reason: if approved {
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 97eb5a4..94b37c5 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -1666,6 +1666,54 @@ mod tests {
+         assert_eq!((t.gmem_pass_count, t.sysmem_pass_count, t.gmem_fused_pass_count), (1, 0, 1));
+     }
+ 
++    #[test]
++    fn pdx234_padded_color_load_allows_gmem_and_rejects_unpadded() {
++        // PDX234 1096x2560 linear BGRA IOSurface: aligned_w=1104 (stride=4416), aligned_h=2560.
++        // Imported surfaces lack GMEM_APPROVED_BY_BACKEND but cover full 16x4 blocks for LOAD.
++        let mk_iosurf = |id: u64, va: u64, w: u32, h: u32, stride: u32, size: u64| NmResourceDescriptor {
++            token: NmResourceToken { id, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 },
++            gpu_addr: NmGpuAddress { va, address_space_generation: 1, size_bytes: size, align_bytes: 4096, flags: 0 },
++            visibility: NmVisibilityContract {
++                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
++                cpu_access_mask: 3,
++                gpu_access_mask: 3,
++                capability_flags: 0,
++            },
++            layout: ImageLayout::Linear as u16,
++            pixel_format: PixelFormat::Bgra8Unorm as u16,
++            width: w,
++            height: h,
++            stride_bytes: stride,
++        };
++        let pdx_ok = mk_iosurf(720, ADRENO740_VA_START + 0x4700_0000, 1096, 2560, 4416, 4416 * 2560);
++        let pdx_short_stride = mk_iosurf(721, ADRENO740_VA_START + 0x4800_0000, 1096, 2560, 4384, 4384 * 2560);
++        let pdx_short_backing = mk_iosurf(722, ADRENO740_VA_START + 0x4900_0000, 1096, 2560, 4416, 4416 * 2559);
++        let check_load = |desc: &NmResourceDescriptor, is_color: bool, samples: u32| {
++            decide_render_mode_for_pass_mrt_checked(
++                &[GmemAttachmentCheck {
++                    desc,
++                    needs_load: true,
++                    needs_store: true,
++                    is_color,
++                    skip_stencil_plane: false,
++                    stencil_plane_only: false,
++                    explicit_ubwc: None,
++                }],
++                &[],
++                desc.width,
++                desc.height,
++                samples,
++                true,
++                false,
++            )
++        };
++        assert!(matches!(check_load(&pdx_ok, true, 1), RenderModeDecision::Gmem { .. }));
++        assert!(matches!(check_load(&pdx_short_stride, true, 1), RenderModeDecision::Sysmem { .. }));
++        assert!(matches!(check_load(&pdx_short_backing, true, 1), RenderModeDecision::Sysmem { .. }));
++        assert!(matches!(check_load(&pdx_ok, false, 1), RenderModeDecision::Sysmem { .. }));
++        assert!(matches!(check_load(&pdx_ok, true, 4), RenderModeDecision::Sysmem { .. }));
++    }
++
+     #[test]
+     fn msaa_resolve_into_unpadded_linear_target_stays_in_gmem() {
+         // WebGL's default 300x150 canvas: the IOSurface is 1216-byte rows, 150 rows, 4 KiB-rounded (184320 bytes),

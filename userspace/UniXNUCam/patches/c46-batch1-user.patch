@@ -1,0 +1,2585 @@
+diff --git a/pdxcam-user/Fast.inc b/pdxcam-user/Fast.inc
+index 9e6c0cc..7ddc731 100755
+--- a/pdxcam-user/Fast.inc
++++ b/pdxcam-user/Fast.inc
+@@ -28,6 +28,22 @@ static uint32_t pdx_jpeg_codec(id obj,SEL s){
+  const uint32_t c=pdx_codec_orig(obj,s),t=pdx_file_orig(obj,sel_registerName("outputFileType"));
+  return pdx_wants_jpeg(obj,t,c)?chooseCodec(c,t,true,false):c;
+ }
++// 24A446 BWPhotoEncoderController +0x94 reads vtCompressionProperties,
++// then Quality. Leave HEIF, special captures and metadata dictionaries alone.
++static NSDictionary *(*pdx_vt_orig)(id,SEL);
++static NSDictionary *pdx_quality(id obj,SEL cmd){
++ NSDictionary *base=pdx_vt_orig(obj,cmd);
++ if(([PdxCamSensorFeed options]&(1u<<23)) ||
++    (base&&![base isKindOfClass:[NSDictionary class]]))return base;
++ const auto codec=pdx_codec_orig(obj,sel_registerName("outputFormat"));
++ const auto type=pdx_file_orig(obj,sel_registerName("outputFileType"));
++ if(codec==0x6a706567u){
++  for(SEL g:pdx_special)if(((uint32_t(*)(id,SEL))objc_msgSend)(obj,g))return base;
++ }else if(!pdx_wants_jpeg(obj,type,codec))return base;
++ NSMutableDictionary *copy=base?[base mutableCopy]:[NSMutableDictionary dictionary];
++ copy[@"Quality"]=@(0.92f);
++ return [copy copy];
++}
+ static void pdx_fast_photo_install(){
+  const char *mode=getenv("PDX_CAM_PHOTO");
+  pdx_jpeg_always=mode&&!strcmp(mode,"jpeg");
+@@ -53,5 +69,13 @@ static void pdx_fast_photo_install(){
+  pdx_codec_orig=reinterpret_cast<decltype(pdx_codec_orig)>(method_getImplementation(codec));   // both before either swap
+  method_setImplementation(codec,reinterpret_cast<IMP>(pdx_jpeg_codec));
+  method_setImplementation(m,reinterpret_cast<IMP>(pdx_jpeg));
+- os_log_error(pdx_cam_fig_log(),"c32: photo switch ready always=%d",(int)pdx_jpeg_always);
++ Method quality=class_getInstanceMethod(settings,sel_registerName("vtCompressionProperties"));
++ if(quality&&method_getNumberOfArguments(quality)==2){
++  method_getReturnType(quality,ty,sizeof ty);
++  if(ty[0]=='@'){
++   pdx_vt_orig=reinterpret_cast<decltype(pdx_vt_orig)>(method_getImplementation(quality));
++   method_setImplementation(quality,reinterpret_cast<IMP>(pdx_quality));
++  }
++ }
++ os_log_error(pdx_cam_fig_log(),"v35: photo switch always=%d quality=%d",(int)pdx_jpeg_always,pdx_vt_orig!=nullptr);
+ }
+diff --git a/pdxcam-user/PdxCamAfCore.h b/pdxcam-user/PdxCamAfCore.h
+index 1764a4a..92f0714 100755
+--- a/pdxcam-user/PdxCamAfCore.h
++++ b/pdxcam-user/PdxCamAfCore.h
+@@ -13,12 +13,29 @@ typedef struct {
+ } AfPermit;
+ typedef struct { int zoom, far_code, near_code; } AfKnot;
+ typedef struct { int zoom, focus; } AfTarget;
++enum { AF_HISTORY=20,AF_OBS=32 };
++/* Workspace for an isolated skewed peak. Never placed on the frame stack. */
++typedef struct {
++    int x[AF_OBS],y[AF_OBS],at[AF_OBS],norm[AF_OBS],n,delta[6];
++    int64_t a[6][7];
++} AfFit;
+ typedef struct {
+     AfPermit p;
+     AfTarget target;
+-    int lo, hi, coarse, fine, best, point[11];
+-    uint32_t score[11], baseline;
++    int lo, hi, coarse, fine, best, point[AF_HISTORY];
++    uint32_t score[AF_HISTORY], baseline;
+     unsigned n, stage, changes;
++    int local,origin,direction,reverse;
++    int rival, anchor, ambiguous,seed;
++    uint32_t incumbent, alternate;
++    int prediction;
++    int probeAt[3];
++    uint32_t probeValue[3];
++    uint32_t outer[AF_HISTORY],tile;
++    uint32_t detail,inner[AF_HISTORY];
++    int spatial,guard;
++    AfFit fit;
++    int resolving,back,noisy,centreOnly;
+ } AfState;
+ static const int af_keys[9]={1022,1071,1127,1176,1230,1281,1335,1393,1450};
+ 
+@@ -55,28 +72,39 @@ static inline int af_hall888(const AfPermit *p,const uint8_t *unit,size_t len,
+     result[0]=tmp[0]; result[1]=tmp[1];
+     return 0;
+ }
++static inline int af_curve_at(const AfPermit *p,int key,const AfKnot *curve,size_t count,AfKnot *out){
++    if (!curve || count!=9 || key<af_keys[0] || key>af_keys[8]) return AF_INVALID;
++    for (int i=0;i<9;i++) {
++        AfKnot k=curve[i];
++        if (k.zoom<p->zlow || k.zoom>p->zhigh || k.far_code<p->low ||
++            k.near_code>p->high || k.far_code>k.near_code ||
++            k.near_code-k.far_code<24) return AF_INVALID;
++    }
++    int i=0;
++    while (key>af_keys[i+1]) i++;
++    int x=key-af_keys[i], dx=af_keys[i+1]-af_keys[i];
++    AfKnot a=curve[i], b=curve[i+1];
++    out->zoom=af_interp(a.zoom,b.zoom,x,dx);
++    out->far_code=af_interp(a.far_code,b.far_code,x,dx);
++    out->near_code=af_interp(a.near_code,b.near_code,x,dx);
++    return 0;
++}
+ /* Mechanical envelopes are supplied by the owner. No default telephoto DACs. */
+ static inline int af_begin(AfState *s,const AfPermit *p,int key,const AfKnot *curve,size_t count) {
+     if (!s) return AF_INVALID;
+     if (!af_ok(p)) { s->stage=0; return AF_EPERM; }
+     AfPermit copy=*p;
+-    *s=AfState{}; s->p=copy; s->lo=copy.low; s->hi=copy.high;
++#ifdef __cplusplus
++    *s=AfState{};
++#else
++    *s=(AfState){0};
++#endif
++    s->p=copy; s->lo=copy.low; s->hi=copy.high;
+     p=&s->p;
+     if (p->lens==AF_650) {
+-        if (!curve || count!=9 || key<af_keys[0] || key>af_keys[8]) return AF_INVALID;
+-        for (int i=0;i<9;i++) {
+-            AfKnot k=curve[i];
+-            if (k.zoom<p->zlow || k.zoom>p->zhigh || k.far_code<p->low ||
+-                k.near_code>p->high || k.far_code>k.near_code ||
+-                k.near_code-k.far_code<24) return AF_INVALID;
+-        }
+-        int i=0;
+-        while (key>af_keys[i+1]) i++;
+-        int x=key-af_keys[i], dx=af_keys[i+1]-af_keys[i];
+-        AfKnot a=curve[i], b=curve[i+1];
+-        s->target.zoom=af_interp(a.zoom,b.zoom,x,dx);
+-        s->lo=af_interp(a.far_code,b.far_code,x,dx);
+-        s->hi=af_interp(a.near_code,b.near_code,x,dx);
++        AfKnot out;
++        if(af_curve_at(p,key,curve,count,&out))return AF_INVALID;
++        s->target.zoom=out.zoom;s->lo=out.far_code;s->hi=out.near_code;
+     } else if (key || count || curve) return AF_INVALID;
+     s->stage=AF_COARSE;
+     s->target.focus=s->lo;
+@@ -106,12 +134,12 @@ static inline int af_follow(const AfState *s,const AfPermit *live,
+     int i=0;
+     while (ratio>ratios[i+1]) i++;
+     int k=af_interp(af_keys[i],af_keys[i+1],ratio-ratios[i],ratios[i+1]-ratios[i]);
+-    AfState next;
+-    int rc=af_begin(&next,live,k,curve,n);
++    AfKnot next;
++    int rc=af_curve_at(live,k,curve,n,&next);
+     if (rc) return rc;
+     *key=k;
+-    prediction->zoom=next.target.zoom;
+-    prediction->focus=af_interp(next.lo,next.hi,s->target.focus-s->lo,s->hi-s->lo);
++    prediction->zoom=next.zoom;
++    prediction->focus=af_interp(next.far_code,next.near_code,s->target.focus-s->lo,s->hi-s->lo);
+     return 0;
+ }
+ static inline int af_pixel(const AfRoi *r,unsigned x,unsigned y) {
+@@ -156,6 +184,979 @@ static inline int af_peak(const AfState *s) {
+     int64_t den=2*(u*b+v*a);
+     return den ? af_clamp(x+(int)((u*b*b-v*a*a)/den),x-(int)a,x+(int)b) : x;
+ }
++enum { AF_PROBE=1, AF_RISE, AF_GRID, AF_CLIMB, AF_EDGE, AF_PREDICT };
++/* Opt in only with a settled, permitted position. af_begin alone retains
++ * the cold-start / zoom-curve search for owners without position feedback. */
++static inline void af_local(AfState *s,int at) {
++    s->fit.n=s->resolving=s->back=s->guard=s->noisy=0;
++    s->prediction=s->rival=s->ambiguous=s->seed=0;
++    s->baseline=0; s->local=AF_PROBE; s->stage=AF_COARSE; s->target.focus=s->origin=at;
++    s->changes=s->best=s->n=0;
++    s->fine=af_clamp((s->hi-s->lo)/16,4,24);
++}
++/* Keep the scan monotone. Cell centres cover both hard stops within
++ * half a pitch. Refine the leading two basins, never the adjacent shoulder. */
++enum { AF_SURVEY=1, AF_COMPARE, AF_RETURN };
++static inline int af_cells(const AfState *s) {
++    /* At short travel, a 24-code move covers a full cell. */
++    return s->hi-s->lo<=12*24 ? 12:10;
++}
++static inline int af_gridpoint(const AfState *s,int i) {
++    int cells=af_cells(s);
++    return s->lo+(s->hi-s->lo)*(2*(s->reverse?cells-1-i:i)+1)/(2*cells);
++}
++static inline int af_survey(AfState *s,int x) {
++    s->stage=AF_COARSE; s->local=AF_GRID;
++    s->n=s->best=s->baseline=s->changes=0;
++    s->reverse=x-s->lo>s->hi-x;
++    s->target.focus=af_gridpoint(s,0);
++    return 0;
++}
++/* Fixed point approximation to log2, in Q10. */
++static inline int af_log(uint32_t x) {
++    if(!x)return 0;
++    unsigned p=31-__builtin_clz(x);
++    unsigned z=(unsigned)(((uint64_t)x<<10)/(1u<<p))-1024u;
++    return (int)(p*1024+z+((z*(1024-z)*3)>>13));
++}
++/* Spatial AF is opt-in, for taps with three valid, concentric ROI readings.
++ * Only settled positions are stored. Scan, bracket and verify share them. */
++enum { AF_SCOUT=1, AF_BRACKET, AF_CONFIRM };
++static inline int af_distance(int x,int y){ return x>y?x-y:y-x; }
++static inline int af_abort_tap(AfState *s,int x){
++    s->spatial=0;
++    af_local(s,x);s->guard=1;
++    return af_survey(s,x);
++}
++/* In a diffuse scene the windows co-vary. Average them for noise rejection.
++ * Use one common metric for a complete fit, selected at the measured crest. */
++static inline unsigned af_channel(const AfState *s,int i,int diffuse){
++    if(diffuse==1)return (s->score[i]+2*s->outer[i])/3;
++    if(diffuse==2)return s->inner[i];
++    if(diffuse==3){
++        /* A half-width tile has a quarter of its parent's area.
++         * Discount the enclosing response only by that fraction.
++         * Limit the correction on a background-only shoulder. */
++        unsigned t=s->score[i],o=s->outer[i];
++        return o>=4*t?(t+3)/4:(5*t-o+2)/4;
++    }
++    return s->score[i];
++}
++/* High precision log2 in Q16 by binary squaring. v > 0. */
++static inline int af_log16(uint32_t v){
++    int p=31-__builtin_clz(v),q=p<<16;
++    uint64_t z=(uint64_t)v<<(30-p);
++    for(int bit=15;bit>=0;--bit){
++        z=(z*z)>>30;
++        if(z>=(2ull<<30)){z>>=1;q|=1<<bit;}
++    }
++    return q;
++}
++static inline int af_vertex(int a,int b,int64_t l,int64_t r){
++    int64_t den=2*(l*b+r*a),num=l*b*b-r*a*a;
++    if(den<=0)return 0;
++    int64_t delta=(num+(num<0?-den:den)/2)/den;
++    return delta< -a?-a:delta>b?b:(int)delta;
++}
++/* Distant readings bound the pedestal. Never subtract a shoulder as floor. */
++static inline int af_log_vertex(int a,int b,unsigned l,unsigned c,unsigned r,unsigned floor){
++    unsigned smallest=l<r?l:r;
++    if(c<smallest)smallest=c;
++    if(floor*2ull>=smallest)floor=0;
++    int h=af_log16(c-floor);
++    return af_vertex(a,b,h-af_log16(l-floor),h-af_log16(r-floor));
++}
++static inline int af_want(AfState *s,int x){
++    s->target.focus=af_clamp(x,s->lo,s->hi);return 0;
++}
++static inline int af_find(const AfState *s,int x){
++    for(int i=0;i<(int)s->n;i++)if(s->point[i]==x)return i;
++    return -1;
++}
++/* A local fluctuation must not qualify on a ratio between two windows.
++ * Require movement contrast in both channels at the SAME pair of positions. */
++static inline int af_evidence(const AfState *s,int k){
++    /* Exclude peaks carried mainly by the outer ring. Allow the tile
++     * and outer response to agree on a single textured plane. */
++    if(4ull*s->score[k]<3ull*s->outer[k])return 0;
++    for(int j=0;j<(int)s->n;j++){
++        if(af_distance(s->point[k],s->point[j])*16<s->hi-s->lo)continue;
++        if(s->score[k]>2ull*s->score[j] && s->outer[k]>2ull*s->outer[j])return 1;
++    }
++    return 0;
++}
++static inline int af_finish_tap(AfState *s,int x,unsigned combined,int crest,int proposed){
++    if(x!=proposed){
++        s->spatial=AF_CONFIRM;s->stage=AF_VERIFY;
++        s->incumbent=s->score[crest];
++        return af_want(s,proposed);
++    }
++    int i=af_find(s,x);
++    if(i<0 || !af_evidence(s,i) || s->tile*100ull<92ull*s->score[crest])
++        return af_abort_tap(s,x);
++    s->baseline=combined;s->stage=AF_LOCK;s->spatial=0;s->changes=0;
++    return 1;
++}
++/* The scan has covered the travel and the tile never carried a peak of its
++ * own: a tap on a plain patch with texture around it. Every stop also has
++ * the enclosing response, so refine that crest instead of scanning again.
++ * Only when the flanks are broad enough for this pitch: next to a narrow
++ * crest the unmeasured gaps could hide the subject. Returns -1 if not. */
++static __attribute__((noinline)) int af_enclosing(AfState *s){
++    int k=0,t=0,n=(int)s->n,span=s->hi-s->lo;
++    unsigned low=s->outer[0],dark=s->score[0];
++    for(int j=1;j<n;j++){
++        if(s->outer[j]>s->outer[k])k=j;
++        if(s->score[j]>s->score[t])t=j;
++        if(s->outer[j]<low)low=s->outer[j];
++        if(s->score[j]<dark)dark=s->score[j];
++    }
++    int x=s->point[k],l=-1,r=-1;
++    unsigned top=s->outer[k];
++    if(n<4 || top<16 || top-low<top/12)return -1;
++    for(int j=0;j<n;j++){
++        int at=s->point[j];
++        if(at<x && (l<0 || s->point[l]<at))l=j;
++        if(at>x && (r<0 || s->point[r]>at))r=j;
++    }
++    if((l>=0 && s->outer[l]*8ull<top) || (r>=0 && s->outer[r]*8ull<top))return -1;
++    /* A shallow range proves breadth only above its own floor. */
++    if(top<=3ull*low && ((l>=0 && 4ull*(s->outer[l]-low)<top-low) ||
++                         (r>=0 && 4ull*(s->outer[r]-low)<top-low)))return -1;
++    /* Either the tile is nearly blank next to its surround at every bright
++     * stop, or the whole range is shallow. Otherwise the tile has a say: scan finer. */
++    if(top>3ull*low)
++        for(int j=0;j<n;j++)
++            if(s->outer[j]*8ull>=top && (s->score[j]*5ull>2ull*s->outer[j] ||
++               (s->score[j]*3ull>s->outer[j] && s->score[j]>=s->score[k])))return -1;
++    /* A tile crest elsewhere is a subject at another depth. */
++    if(t!=k && t!=l && t!=r && s->score[t]>2ull*dark)return -1;
++    /* So is a second crest behind a real valley. */
++    for(int j=0;j<n;j++){
++        if(j==k || j==l || j==r || s->outer[j]*2ull<top)continue;
++        unsigned valley=s->outer[j];
++        for(int i=0;i<n;i++)
++            if((s->point[i]-x)*(s->point[i]-s->point[j])<0 && s->outer[i]<valley)valley=s->outer[i];
++        if(valley*10ull<s->outer[j]*9ull)return -1;
++    }
++    int guess=x;
++    if(l>=0 && r>=0){
++        int a=x-s->point[l],b=s->point[r]-x;
++        guess+=af_clamp(af_log_vertex(a,b,s->outer[l],top,s->outer[r],0),-a/2,b/2);
++    }
++    /* A shallow crest needs the longer baseline to rise above noise. */
++    int d=af_clamp(top<=3ull*low?span/12:span/40,1,24);
++    s->spatial=0;s->guard=1;
++    s->incumbent=top;s->alternate=0;s->anchor=x;s->seed=0;
++    s->stage=AF_FINE;s->local=AF_PREDICT;s->rival=AF_SURVEY;
++    s->n=s->best=s->changes=s->baseline=0;s->fine=d;s->prediction=0;
++    return af_want(s,af_clamp(guess-d,s->lo,s->hi-2*d));
++}
++static __attribute__((noinline)) int af_tap(AfState *s,int x,uint32_t combined){
++    if(!s->tile || !combined || s->tile>34000000u || !s->detail ||
++       s->detail>68000000u || s->n>=AF_HISTORY)
++        return af_abort_tap(s,x);
++    int i=af_find(s,x);
++    if(i<0)i=(int)s->n++;
++    s->point[i]=x;s->score[i]=s->tile;s->outer[i]=combined;s->inner[i]=s->detail;
++    int span=s->hi-s->lo;
++    if(s->spatial==AF_CONFIRM){
++        if(!af_evidence(s,i) || 100ull*s->tile<92ull*s->incumbent)
++            return af_abort_tap(s,x);
++        s->stage=AF_LOCK;s->spatial=0;s->baseline=combined;s->changes=0;
++        return 1;
++    }
++    int k=0;
++    for(int j=1;j<(int)s->n;j++)if(s->score[j]>s->score[k])k=j;
++    int peak=s->point[k];
++    unsigned top=s->score[k];
++    /* Test the spatial prediction against a directly observed
++     * foreground shoulder. The most concentrated sample is least
++     * affected by the enclosing ring. A negative residual is not
++     * consistent with additional nonnegative texture leaking in. */
++    int diffuse=1,consistent=1,clean=k,distinct=0;
++    for(int j=0;j<(int)s->n;j++){
++        unsigned t=s->score[j],o=s->outer[j],v=s->inner[j];
++        if(af_distance(s->point[j],peak)*4>span && o*4ull>top && t*2ull<o)distinct=1;
++        if(t*4ull<top)continue;
++        if(16ull*af_distance((int)t,(int)o)>top ||
++           32ull*af_distance((int)v,(int)t)>top)diffuse=0;
++        if(4ull*af_distance((int)v,(int)t)>top || 64ull*v>64ull*t+top)consistent=0;
++        if((uint64_t)t*s->outer[clean]>(uint64_t)o*s->score[clean])clean=j;
++    }
++    if(32ull*af_distance((int)s->inner[clean],(int)s->score[clean])>top)
++        consistent=0;
++    if(!diffuse){
++        diffuse=distinct?0:consistent?2:3;
++        for(int j=0;j<(int)s->n;j++)
++            if(s->score[j]*4ull>=top && af_channel(s,j,diffuse)>af_channel(s,k,diffuse))k=j;
++        peak=s->point[k];
++    }
++    unsigned floor=af_channel(s,k,diffuse);
++    for(int j=0;j<(int)s->n;j++){
++        unsigned val=af_channel(s,j,diffuse);
++        if(val<floor)floor=val;
++    }
++    /* A low derived score in a ring is not a dark reference. */
++    if(diffuse==3){
++        unsigned black=s->score[0];
++        for(int j=1;j<(int)s->n;j++)if(s->score[j]<black)black=s->score[j];
++        if(black>floor)floor=black;
++    }
++    int d=span/24;
++    if(d>=24)d-=d%24;
++    if(s->spatial==AF_BRACKET){
++        d=s->fine;
++        int m=s->anchor;
++        int l=af_find(s,m-d),c=af_find(s,m),r=af_find(s,m+d);
++        /* Take the nearest side first; do not resend an observed centre. */
++        if(l<0 && (r>=0 || x<=m))return af_want(s,m-d);
++        if(c<0)return af_want(s,m);
++        if(r<0)return af_want(s,m+d);
++        if(l<0)return af_want(s,m-d);
++        uint32_t left=af_channel(s,l,diffuse),centre=af_channel(s,c,diffuse),right=af_channel(s,r,diffuse);
++        if((left>centre && m-d>s->lo) || (right>centre && m+d<s->hi)){
++            if(++s->changes>2)return af_abort_tap(s,x);
++            s->anchor=af_clamp(m+(right>left?d:-d),s->lo+d,s->hi-d);
++            return af_want(s,s->anchor+(right>left?d:-d));
++        }
++        if(left+right>=2ull*centre){
++            if(m-d==s->lo && left>centre)return af_finish_tap(s,x,combined,k,m-d);
++            if(m+d==s->hi && right>centre)return af_finish_tap(s,x,combined,k,m+d);
++            return af_abort_tap(s,x);
++        }
++        int off=af_log_vertex(d,d,left,centre,right,floor);
++        return af_finish_tap(s,x,combined,k,m+off);
++    }
++    /* One to two small moves per shoulder, reserving a distinct
++     * inner sample for the final bracket if the slope is uncertain. */
++    int half=span/16;
++    /* Use complete motor frames for the leading shoulder. */
++    if(half>24)half=((half+12)/24)*24;
++    /* Bound the inward polish to one slew frame. The outgoing search
++     * can cover two slew frames, also at the limit of travel. */
++    int inward=af_clamp(half,1,24);
++    if(s->n==1){
++        s->reverse=x-s->lo>s->hi-x;
++        if((s->tile*8ull>combined*9ull && s->detail>combined) ||
++           (af_distance((int)s->tile,(int)combined)*64ull<combined &&
++            af_distance((int)s->detail,(int)combined)*32ull<combined)){
++            /* With texture in the initial window, probe towards the
++             * longer side. Avoid a reversal forced by an end stop. */
++            int dir=s->reverse?-1:1;
++            return af_want(s,x+dir*(2*d));
++        }
++    }
++    /* A second local reading comparable to the first can straddle
++     * a summit. Complete the triplet on the higher side before
++     * committing to a long move. This never waives the contrast test. */
++    if(s->n==2 && !af_evidence(s,k) && af_distance(s->point[0],x)<=half &&
++       s->score[k]>s->outer[k]*5ull/4 && s->inner[k]>s->outer[k] &&
++       s->score[1-k]*2ull>=s->score[k]){
++        int delta=s->point[k]-s->point[1-k];
++        int to=peak+delta;
++        if(to>=s->lo && to<=s->hi)return af_want(s,to);
++    }
++    /* A corroborated local fall leaves the unmeasured flank more
++     * informative than the next distant grid cell. A steering cue
++     * cannot authorize a lock. */
++    if(s->n==2 && k==0 && !af_evidence(s,k) &&
++       s->tile*4ull<s->score[0]*3ull && combined<s->outer[0] &&
++       s->score[0]*8ull>9ull*s->outer[0] && s->inner[0]>s->outer[0]){
++        int to=peak+(peak>x?half:-half);
++        if(to>=s->lo && to<=s->hi)return af_want(s,to);
++    }
++    if(af_evidence(s,k)){
++        int l=-1,r=-1;
++        for(int j=0;j<(int)s->n;j++){
++            int t=s->point[j];
++            if(t<peak && (l<0 || s->point[l]<t))l=j;
++            if(t>peak && (r<0 || s->point[r]>t))r=j;
++        }
++        int a=l<0?0:peak-s->point[l],b=r<0?0:s->point[r]-peak;
++        /* Complete the moving bracket without returning to a fixed grid. */
++        int step=af_distance(peak,x)>half?inward:half;
++        unsigned c=af_channel(s,k,diffuse);
++        unsigned left=l<0?0:af_channel(s,l,diffuse);
++        unsigned right=r<0?0:af_channel(s,r,diffuse);
++        /* On a reversal, sample the intervening shoulder on the way
++         * back. Avoid crossing the summit twice. When the last sample
++         * already provides one flank use a single motor frame opposite. */
++        if(x<peak && a>half && left*8ull<c)return af_want(s,peak-inward);
++        if(x>peak && b>half && right*8ull<c)return af_want(s,peak+inward);
++        if((a && a<=half && left*2ull>c) || (b && b<=half && right*2ull>c))
++            step=inward;
++        /* When rising from the pedestal, advance through the toe
++         * in a single leg. Do not extrapolate through the crest. */
++        if(x==peak && half>24 && floor*4ull>c && (a>half || b>half))
++            step=half+inward;
++        /* Estimate which way to approach a missing flank. On a
++         * rising pair one long step can cross a narrow maximum.
++         * Choose the last leg to fit one motor frame when possible. */
++        if(x==peak && (a==half || b==half) && (a?left:right)*3ull>c)
++            step=inward;
++        /* Avoid sampling immediately beside a hard stop. */
++        int room=!a?peak-s->lo:!b?s->hi-peak:0;
++        if(room>step && room-step<d && step>inward)step=inward;
++        if(peak>s->lo && !a)return af_want(s,peak-step);
++        if(peak<s->hi && !b)return af_want(s,peak+step);
++        int guess=peak;
++        if(a && b){
++            if(a>half && left*8ull<c)return af_want(s,peak-inward);
++            if(b>half && right*8ull<c)return af_want(s,peak+inward);
++            int off=af_log_vertex(a,b,left,c,right,floor);
++            guess+=af_clamp(off,-a/2,b/2);
++            /* Reuse well-sampled shoulders. For unequal spacing require
++             * a separate low reading for pedestal subtraction. */
++            int pedestal=2ull*floor<left && 2ull*floor<right;
++            int balanced=a==b && 4ull*left>c && 4ull*right>c;
++            /* Nearly symmetric wings have little floor-dependent
++             * shift. Reuse them if the vertex is insensitive to
++             * the pedestal, including modestly uneven spacing. */
++            if(!balanced && !pedestal && 2*a>=b && 2*b>=a &&
++               left*4ull>c && right*4ull>c){
++                unsigned dark=(left<right?left:right)/2;
++                int alt=af_log_vertex(a,b,left,c,right,dark?dark-1:0);
++                balanced=af_distance(alt,off)<=1;
++            }
++            if((balanced || pedestal) && a*32>=span && b*32>=span &&
++               a*8<=span && b*8<=span && off>=-a/2 && off<=b/2 &&
++               left*8ull>c && right*8ull>c && left<c && right<c)
++                return af_finish_tap(s,x,combined,k,guess);
++        }else{
++            int gap=a?-a:b;
++            /* Reuse the exact endpoint as one flank of the final fit. */
++            if(af_distance(gap,0)>2*d)return af_want(s,peak+(a?-2:2)*d);
++            if(2ull*(a?left:right)>c)guess+=gap/4;
++        }
++
++        /* One bad flank need not discard the other two readings.
++         * Re-centre by replacing only the less informative side. */
++        if(a && b && left<c && right<c){
++            if(a==b && a>=2*d && (left*4ull<c || right*4ull<c)){
++                int to=peak+(left<right?-d:d);
++                if(af_find(s,to)<0)return af_want(s,to);
++            }
++            if(a!=b && a>=d && b>=d && (left*4ull<c || right*4ull<c)){
++                int to=peak+(a>b?-d:d);
++                if(af_find(s,to)<0)return af_want(s,to);
++            }
++            if((a*32<span || left*8ull<=c) && a!=d && peak-s->lo>=d &&
++               af_find(s,peak-d)<0)return af_want(s,peak-d);
++            if((b*32<span || right*8ull<=c) && b!=d && s->hi-peak>=d &&
++               af_find(s,peak+d)<0)return af_want(s,peak+d);
++            if(a!=b && (2ull*floor>=left || 2ull*floor>=right)){
++                int gap=a<b?a:b, to=peak+(a<b?gap:-gap);
++                if(gap*32>=span && gap<=half && af_find(s,to)<0)return af_want(s,to);
++            }
++        }
++        /* Prefer a real, already measured shoulder over a second
++         * complete triplet, including near hard stops. */
++        if(a && b && (a>half || b>half)){
++            if(a>half && left<c)return af_want(s,peak-inward);
++            if(b>half && right<c)return af_want(s,peak+inward);
++        }
++        if(af_distance(guess,peak)<=d/2)guess=peak;
++        /* Fit at a hard stop with a single extra midpoint if half
++         * of the bracket has already been visited. */
++        if(!a || !b){
++            int gap=a?a:b;
++            if(gap>=2*d && gap<=2*half && !(gap&1))d=gap/2;
++        }
++        s->fine=d;s->anchor=af_clamp(guess,s->lo+d,s->hi-d);
++        s->spatial=AF_BRACKET;s->stage=AF_FINE;s->changes=0;
++        int next=s->anchor+(x<=s->anchor?-d:d);
++        if(af_find(s,next)<0)return af_want(s,next);
++        if(af_find(s,s->anchor)<0)return af_want(s,s->anchor);
++        return af_want(s,2*s->anchor-next);
++    }
++    /* Advance from the covered interval, aligned to a whole motor
++     * frame when possible. Skip a stop already within half a pitch. */
++    int pitch=span/5;
++    if(pitch>=24)pitch-=pitch%24;
++    /* Cover the nearest end first, filling open intervals in order.
++     * No sample from a previous request or exposure epoch is reused. */
++    /* A single additional slew frame may close a short tail.
++     * Permit that leg only within a quarter of usable travel. */
++    int limit=4*(pitch+24)<=span?pitch+24:pitch;
++    int last=0;
++    for(int pass=0;pass<=(int)s->n;pass++){
++        int next=span+1;
++        for(int j=0;j<(int)s->n;j++){
++            int distance=s->reverse?s->hi-s->point[j]:s->point[j]-s->lo;
++            if((pass==0 || distance>last) && distance<next)next=distance;
++        }
++        int to=-1;
++        if(!pass && next>pitch/2){
++            int reach=next-pitch/2;
++            int move=((reach+23)/24)*24;
++            if(move>limit)move=pitch;
++            /* Avoid a short extra stop immediately before reversing.
++             * Split the remaining interval into equal motor legs. */
++            if(reach>pitch && reach<2*pitch && move<=pitch){
++                int first=((reach+47)/48)*24;
++                move=af_clamp(first,24,pitch);
++            }
++            to=af_clamp(next-move,0,next-1);
++        }
++        else if(next<=span && next-last>limit){
++            int cells=(next-last+pitch-1)/pitch;
++            int move=(next-last+cells-1)/cells;
++            if(move>=24)move=((move+23)/24)*24;
++            to=last+move;
++        }
++        else if(next>span && span-last>pitch/2){
++            int reach=span-last-pitch/2;
++            int move=af_clamp(((reach+23)/24)*24,1,reach<=limit?limit:pitch);
++            to=af_clamp(last+move,last+1,span);
++        }
++        if(to>=0)return af_want(s,s->reverse?s->hi-to:s->lo+to);
++        if(next>span)break;
++        last=next;
++    }
++    if(!af_evidence(s,k) && !af_enclosing(s))return 0;
++    /* Under-sampled flanks can hide an attenuated small-window summit.
++     * Split only the adjacent unresolved interval before global fallback. */
++    for(int sign=-1;sign<=1;sign+=2){
++        int gap=sign<0?peak-s->lo:s->hi-peak;
++        for(int j=0;j<(int)s->n;j++){
++            int delta=(s->point[j]-peak)*sign;
++            if(delta>0 && delta<gap)gap=delta;
++        }
++        if(gap>half && s->n<AF_HISTORY/2)
++            return af_want(s,peak+sign*(gap+1)/2);
++    }
++    return af_abort_tap(s,x);
++}
++
++/* Resolve skew of a single observed crest. Two positive blur responses
++ * share a measured floor. All parameters are Q20, the x unit is 1/16 of
++ * the usable travel. The workspace belongs to the search, never the stack. */
++enum { AF_Q=1048576,AF_J=65536 };
++static inline int af_abs(int v){ return v<0?-v:v; }
++static inline int af_unit(const AfState *s,int x){
++    return (int)((int64_t)(x-s->lo)*(16*AF_Q)/(s->hi-s->lo));
++}
++static inline void af_record(AfState *s,int x,uint32_t y){
++    AfFit *f=&s->fit;
++    for(int i=0;i<f->n;i++) if(f->x[i]==x){ f->y[i]=(int)y;return; }
++    if(f->n<AF_OBS){ f->x[f->n]=x; f->y[f->n++]=(int)y; }
++}
++static inline int af_bell(int u){
++    if(af_abs(u)>=4*AF_Q)return 0;
++    /* Third-order exp on [-1/16,0], raised to power 256 in Q30. */
++    int64_t t=((int64_t)u*u+(1<<17))>>18;
++    int64_t sq=(t*t+(1LL<<29))>>30;
++    int64_t v=(1LL<<30)-t+sq/2-((sq*t)>>30)/6;
++    for(int i=0;i<8;i++)v=(v*v+(1<<29))>>30;
++    return (int)((v+512)>>10);
++}
++static __attribute__((noinline)) int64_t af_residual(AfFit *f,const int *p,int build){
++    int64_t sum=0;
++    if(build)for(int i=0;i<6;i++)for(int j=i;j<7;j++)f->a[i][j]=0;
++    for(int i=0;i<f->n;i++){
++        int g[7],v=f->norm[i];
++        for(int k=0;k<6;k+=3){
++            int u=(int)((int64_t)(f->at[i]-p[k+1])*AF_Q/p[k+2]);
++            int b=af_bell(u);
++            int z=(int)(((int64_t)b*p[k]+AF_Q/2)>>20);
++            int dx=(int)(2LL*z*u/p[k+2]);
++            v-=z; g[k]=b/16;g[k+1]=dx/16;g[k+2]=(int)((int64_t)dx*u/(16*AF_Q));
++        }
++        sum+=(int64_t)v*v;
++        if(build){
++            g[6]=v;
++            for(int j=0;j<6;j++)for(int k=j;k<7;k++)f->a[j][k]+=(int64_t)g[j]*g[k];
++        }
++    }
++    return sum;
++}
++/* Damped least squares. Reject ill-scaled pivots instead of extrapolating. */
++static __attribute__((noinline)) int af_update(AfFit *f,int damp){
++    int64_t (*a)[7]=f->a;
++    for(int i=0;i<6;i++)a[i][i]+=damp;
++    for(int i=0;i<6;i++){
++        if(a[i][i]<=0)return 0;
++        for(int k=i;k<7;k++){
++            int64_t limit=1LL<<(k==6?41:38);
++            if(a[i][k]>limit || a[i][k]< -limit)return 0;
++        }
++        for(int j=i+1;j<6;j++){
++            /* The last pivots of a partly merged pair are small.
++             * Keep extra bits here, splitting products to fit int64. */
++            int64_t q=a[i][j]*(1LL<<23)/a[i][i];
++            if(q>(32LL<<23) || q< -(32LL<<23))return 0;
++            for(int k=j;k<7;k++){
++                int64_t v=a[i][k];
++                a[j][k]-=q*(v/4096)/2048+q*(v%4096)/(1LL<<23);
++            }
++        }
++    }
++    for(int i=5;i>=0;i--){
++        int64_t t=a[i][6]*AF_J;
++        for(int k=i+1;k<6;k++)t-=a[i][k]*f->delta[k];
++        t/=a[i][i];
++        if(t>2*AF_Q || t< -2*AF_Q)return 0;
++        f->delta[i]=(int)t;
++    }
++    return 1;
++}
++static __attribute__((noinline)) int64_t af_solve(AfFit *f,int *p){
++    int damp=1<<22;
++    int64_t err=af_residual(f,p,1);
++    for(int it=0;it<64;it++){
++        if(!af_update(f,damp))break;
++        int next[6];
++        for(int k=0;k<6;k+=3){
++            next[k]=af_clamp(p[k]+f->delta[k],0,2*AF_Q);
++            next[k+1]=af_clamp(p[k+1]+f->delta[k+1],0,16*AF_Q);
++            next[k+2]=af_clamp(p[k+2]+f->delta[k+2],AF_Q/2,4*AF_Q);
++        }
++        int64_t e=af_residual(f,next,0);
++        if(e<err){
++            for(int k=0;k<6;k++)p[k]=next[k];
++            int done=err-e<=1;
++            err=e;
++            if(done)break;
++            damp=af_clamp(damp/4,16,1<<28);
++        }else{
++            if(damp>=1<<28)break;
++            damp*=4;
++        }
++        af_residual(f,p,1);
++    }
++    return err;
++}
++
++/* One observation can be consistent with many decompositions. Accept a
++ * displacement only when several starting points agree on the dominant
++ * component, with residuals small relative to the measured signal. */
++static __attribute__((noinline)) int af_components(AfState *s){
++    AfFit *f=&s->fit;
++    int span=s->hi-s->lo,x=s->anchor,mid=af_unit(s,x),lo=(int)s->baseline;
++    for(int i=0;i<f->n;i++)if(f->y[i]<lo)lo=f->y[i];
++    int scale=(int)s->baseline-lo;
++    if(scale<1)return x;
++    for(int i=0;i<f->n;i++){
++        f->at[i]=af_unit(s,f->x[i]);
++        if(16LL*(f->y[i]-lo)>17LL*scale)return x;
++        f->norm[i]=(int)(((int64_t)(f->y[i]-lo)*AF_Q+scale/2)/scale);
++    }
++    int candidate=mid,support=0;
++    int64_t best=INT64_MAX,other=INT64_MAX;
++    int unit=AF_Q/scale+1;
++    /* Use the larger of the repeatability and quantization errors. */
++    if(s->noisy>unit)unit=s->noisy;
++    int64_t uncertainty=(int64_t)f->n*unit*unit/4;
++    int tol=(16*AF_Q+span-1)/span;
++    for(int sign=-1;sign<=1;sign+=2){
++        /* Include a coalescent start with equal widths, in addition
++         * to the displaced shoulder hypotheses. */
++        for(int step=s->noisy?2:-1;step<=6;step+=s->noisy?2:1){
++            int gap=step>0?step*AF_Q/2:AF_Q/4;
++            int p[6]={AF_Q*2/3,mid-sign*gap/3,AF_Q*3/2,AF_Q/3,mid+sign*gap*2/3,AF_Q};
++            if(step<=0)p[2]=p[5]=AF_Q*5/4;
++            if(step<0){p[2]-=AF_Q/8;p[5]+=AF_Q/8;}
++            p[1]=af_clamp(p[1],0,16*AF_Q);
++            p[4]=af_clamp(p[4],0,16*AF_Q);
++            int64_t e=af_solve(f,p);
++            int k=p[0]>p[3]?0:3;
++            if(p[3-k]<AF_Q/8 || p[k]*4<p[3-k]*5 ||
++               af_abs(p[1]-p[4])>4*AF_Q || af_abs(p[k+1]-mid)>AF_Q/2)continue;
++            if(s->noisy){
++                /* Only correct an observable separation. An unresolved
++                 * shoulder has little support for estimating two widths. */
++                if(af_abs(p[1]-p[4])<(p[2]+p[5])/3 || p[3-k]*8>7*p[k])continue;
++            }
++            if(e<best){
++                if(af_abs(candidate-p[k+1])>tol){
++                    if(best<other)other=best;
++                    support=0;
++                }
++                best=e;candidate=p[k+1];
++            }
++            if(af_abs(candidate-p[k+1])<=tol)support++;
++            else if(e<other)other=e;
++        }
++    }
++    if(s->noisy){
++        /* Retain the summit under model disagreement. */
++        int64_t variance=(int64_t)unit*unit;
++        if(support<2 || best>variance*f->n || other<=best+variance ||
++           af_abs(candidate-mid)>AF_Q/3)return x;
++        return s->lo+(int)(((int64_t)candidate*span+8*AF_Q)/(16*AF_Q));
++    }
++    if(best>4096LL*f->n)return x;
++    if((support<2 && best>uncertainty) || other<=best+uncertainty)
++        return -1;
++    return s->lo+(int)(((int64_t)candidate*span+8*AF_Q)/(16*AF_Q));
++}
++/* A separated rival has already been handled by the ordinary comparison.
++ * Only an isolated high-contrast lobe is observable here. A pair of stable
++ * distant readings is needed to estimate the common black level. */
++static __attribute__((noinline)) int af_isolated(const AfState *s,int x,int top){
++    const AfFit *f=&s->fit;
++    if(s->guard || s->centreOnly || s->rival!=AF_SURVEY || f->n<9 || top<6000)return 0;
++    int span=s->hi-s->lo,low=top,high=0,count=0;
++    /* Do not infer a second plane if either wing is truncated. */
++    if((x-s->lo)*8<span || (s->hi-x)*8<span)return 0;
++    for(int j=0;j<f->n;j++){
++        if(af_distance(f->x[j],x)*4<=span)continue;
++        int y=f->y[j];
++        if(y>high)high=y;
++        if(y<low)low=y;
++        count++;
++    }
++    if(count<2 || high>top/8 || high-low>top/32)return 0;
++    /* Both shoulders must have measurable energy above black. */
++    int left=0,right=0,steep=0;
++    for(int j=0;j<f->n;j++){
++        int dx=f->x[j]-x;
++        /* The two-lobe model is not appropriate for a broad, slowly
++         * varying response. Require at least one resolved steep wing. */
++        if(af_abs(dx)*6<=span && 2LL*f->y[j]<top+low)steep=1;
++        if(af_abs(dx)*4>span || f->y[j]<low+top/64)continue;
++        left+=dx<0;right+=dx>0;
++    }
++    return left && right && steep;
++}
++static __attribute__((noinline)) int af_resolve(AfState *s,int x,unsigned score){
++    if(s->back){
++        if(score*100ull<92ull*s->baseline){
++            if(s->back==1){s->back=2;return af_want(s,s->anchor);}
++            s->stage=0;return AF_UNCERTAIN;
++        }
++        s->stage=AF_LOCK;s->baseline=score;return 1;
++    }
++    if(!s->resolving){
++        s->anchor=x;s->baseline=score;s->resolving=1;
++        /* Check repeatability before selecting the precision and
++         * sample budget of the fit. */
++        return 0;
++    }
++    if(s->resolving==1){
++        unsigned delta=(unsigned)af_distance((int)score,(int)s->baseline);
++        if(delta*1024ull>s->baseline){
++            if(score*100ull<92ull*s->baseline){s->stage=0;return AF_UNCERTAIN;}
++            /* Only enter the noisy fit after a repeatable crest. For
++             * large changes do not extrapolate through subject motion. */
++            if(delta*64ull>s->baseline){s->stage=AF_LOCK;s->baseline=score;return 1;}
++            s->noisy=af_clamp((int)((uint64_t)delta*AF_Q/s->baseline),AF_Q/256,AF_Q/128);
++            af_record(s,x,(score+s->baseline)/2);
++        }
++    }
++    int span=s->hi-s->lo;
++    /* Measure both shoulders and both tails, skipping nearby stops
++     * already observed. Do not use an extrapolated point as a vote. */
++    static const int offsets[]={-2,-4,-6,-8,2,4,6,8,7,3,-3,-7};
++    int end=s->resolving>9?12:8;
++    while(s->resolving<=end && s->fit.n<AF_OBS){
++        int offset=offsets[s->resolving++-1];
++        if(s->noisy && (offset%4))continue;
++        int t=s->anchor+offset*span/64;
++        if(t<s->lo || t>s->hi)continue;
++        int covered=0;
++        for(int j=0;j<s->fit.n;j++)
++            if(af_distance(s->fit.x[j],t)*128<=span)covered=1;
++        if(!covered)return af_want(s,t);
++    }
++    int target=af_components(s);
++    if(target<0 && end==8 && s->fit.n<AF_OBS){
++        /* Conflicting fits: sample interleaved validation positions
++         * once. The extra leg is bounded even if no new point is usable. */
++        s->resolving=10;
++        return af_want(s,s->anchor+7*span/64);
++    }
++    if(target<0)target=s->anchor;
++    if(target==x && score*100ull>=92ull*s->baseline){
++        s->stage=AF_LOCK;s->baseline=score;return 1;
++    }
++    s->back=target==s->anchor?2:1;
++    return af_want(s,target);
++}
++
++static inline int af_predict(const AfState *s,int k,int last) {
++    if (!k || k==last) return -1;
++    int l=af_log(s->score[k-1]), c=af_log(s->score[k]),r=af_log(s->score[k+1]);
++    int den=2*(2*c-l-r);
++    if (den<128 || l>c || r>c) return -1;
++    int a=(s->point[k+1]-s->point[k-1])/2;
++    int shift=(r-l)*a;
++    return s->point[k]+(shift+(shift<0?-den:den)/2)/den;
++}
++static inline int af_refine(AfState *s,int x,int rival) {
++    int d=(s->hi-s->lo)/(2*af_cells(s));
++    s->seed=(int)(rival==AF_COMPARE?s->alternate:s->incumbent);
++    s->stage=AF_FINE; s->local=AF_CLIMB; s->rival=rival;
++    s->n=s->best=s->changes=s->baseline=0; s->fine=d;
++    s->target.focus=af_clamp(x-d,s->lo,s->hi-2*d);
++    if(s->target.focus+d!=x)s->seed=0;
++    return 0;
++}
++static inline int af_sample_grid(AfState *s,int x,uint32_t score) {
++    int cells=af_cells(s);
++    if (s->n>=(unsigned)cells) { s->stage=0; return AF_INVALID; }
++    int j=(int)s->n++;
++    s->point[j]=x; s->score[j]=score;
++    if (score>s->score[s->best]) s->best=j;
++    int peaks=0;
++    uint32_t valley=0,crest=0;
++    for(int k=0;k<j;k++){
++        uint32_t v=s->score[k];
++        if(v<valley)valley=v;
++        if (v<6000 || (k && v<=s->score[k-1]) || v<s->score[k+1]) continue;
++        if(peaks && 2ull*valley<crest && 2ull*valley<v &&
++            5ull*v>crest && 5ull*crest>v)peaks=2;
++        if(!peaks || v>crest){crest=valley=v; if(!peaks)peaks=1;}
++    }
++    if (j+1<cells && peaks<2) { s->target.focus=af_gridpoint(s,j+1); return 0; }
++    int other=-1;
++    uint32_t low=score, top=s->score[s->best];
++    s->alternate=0;
++    for(int k=0;k<=j;k++) {
++        uint32_t v=s->score[k];
++        if(v<low)low=v;
++        if(k>=s->best-1 && k<=s->best+1)continue;
++        /* Suppress the broad, nearly level flank of the best cell.
++         * Retain steep shoulders where a second peak may be undersampled. */
++        uint32_t inner=s->score[k+(k<s->best?1:-1)];
++        if(inner>v && inner*10ull>9ull*top)continue;
++        if(v>s->alternate){
++            s->alternate=v; s->coarse=s->point[k]; other=k;
++        }
++    }
++    /* After a failed spatial search a shallow crest is only a candidate:
++     * the caller holds still on it and demands repeatability to lock. */
++    if (top<16 || top-low<top/12) { s->stage=0; return AF_UNCERTAIN; }
++    /* When both need refinement, visit the basin nearest the sweep
++     * endpoint first, so the final comparison needs only one long move. */
++    if(other>s->best && (7ull*s->alternate>=4ull*top ||
++        (2ull*s->alternate>=top && (other-s->best)*4>=3*cells))) {
++        s->coarse=s->point[s->best]; s->best=other;
++        s->alternate=top; top=s->score[other];
++    }
++    s->incumbent=top;
++    int guess=af_predict(s,s->best,j);
++    /* A near-equal neighbouring cell may hide another peak. Avoid
++     * extrapolating its slope across a shoulder. */
++    if (s->alternate*4ull>3ull*top)guess=-1;
++    /* A dim, bracketed peak can go directly to a short averaged
++     * triplet. Subtract the observed floor before fitting its log. */
++    if(top<6000 && guess>=0 && top>low*2 && 2*s->alternate<top){
++        int k=s->best;
++        int l=af_log(s->score[k-1]-low),c=af_log(top-low),r=af_log(s->score[k+1]-low);
++        int den=2*(2*c-l-r);
++        if(den>0 && l && r){
++            int dx=(s->point[k+1]-s->point[k-1])/2;
++            int t=s->point[k]+(r-l)*dx/den;
++            int half=af_clamp((s->hi-s->lo)/32,1,24);
++            s->local=AF_EDGE;s->stage=AF_FINE;s->rival=AF_SURVEY;
++            s->fine=half;s->n=s->best=0;s->target.focus=af_clamp(t-half,s->lo,s->hi-2*half);
++            return 0;
++        }
++    }
++    if (guess>=0 && top>=6000) {
++        int d=af_clamp((s->hi-s->lo)/44,1,20);
++        int k=s->best;
++        uint32_t a=s->score[k-1], b=s->score[k+1];
++        /* A clean, isolated peak permits a single confirmation. Test its
++         * height against the fit. An inconsistent sample forces a bracket. */
++        if ((k<2 || s->score[k-2]<top/8) && (k+2>j || s->score[k+2]<top/8) &&
++            low<top/15 && a>low && b>low && a+b<top && s->alternate*2ull<top) {
++            int l=af_log(a-low), c=af_log(top-low), r=af_log(b-low);
++            int den=2*(2*c-l-r), dx=(s->point[k+1]-s->point[k-1])/2;
++            if (den>3600 && den<10000) {
++                int v=dx*(r-l);
++                s->prediction=c+(r-l)*(r-l)/(4*den);
++                s->seed=(int)low;
++                s->anchor=s->point[k];
++                s->target.focus=s->anchor+(v+(v<0?-den:den)/2)/den;
++                s->rival=AF_SURVEY; s->stage=AF_VERIFY;
++                return 0;
++            }
++        }
++        /* Retain a settled centre already close to the prediction. */
++        s->anchor=s->point[s->best];
++        int dx=guess-s->point[s->best];
++        s->seed=0;
++        if (dx*2>=-d && dx*2<=d) {
++            s->seed=(int)top; guess=s->point[s->best];
++        }
++        s->stage=AF_FINE;s->local=AF_PREDICT;s->rival=AF_SURVEY;
++        s->n=s->best=s->changes=s->baseline=0; s->fine=d;
++        s->target.focus=af_clamp(guess-d,s->lo,s->hi-2*d);
++        return 0;
++    }
++    return af_refine(s,s->point[s->best],AF_SURVEY);
++}
++static inline int af_near(AfState *s,int x,uint32_t score) {
++    /* A low value by itself cannot distinguish a dim in-focus target
++     * from a noisy valley. Check temporal contrast before moving. */
++    if (s->local==AF_PROBE && !s->n && (s->changes || (score>=1600 && score<11000))) {
++        if (!s->changes) {
++            s->baseline=score; s->changes=1; return 0;
++        }
++        uint32_t a=s->baseline;
++        if (score*100ull<a*98ull || score*100ull>a*102ull)
++            return af_survey(s,x);
++        if (++s->changes<4)return 0;
++        s->changes=s->baseline=0;
++    }
++    /* A stop forces a one-sided fit. Average the triplet there so a
++     * single noisy endpoint cannot move the vertex outside its bracket. */
++    int atStop=s->local==AF_EDGE && s->rival &&
++        (x-(int)s->n*s->fine==s->lo || x+(2-(int)s->n)*s->fine==s->hi);
++    if (s->stage==AF_FINE && (atStop || ((!s->rival || s->incumbent<6000) && score<6000) || s->baseline)) {
++        if (s->changes<2) { ++s->changes; s->baseline+=score+1; return 0; }
++        score=(score+s->baseline-1)/3; s->baseline=s->changes=0;
++    }
++    int i=(int)s->n++,d=s->fine;
++    s->point[i]=x; s->score[i]=score;
++    if (score>s->score[s->best]) s->best=i;
++    if (s->stage==AF_FINE) {
++        if (i==0 && s->local!=AF_EDGE && s->seed>=6000) {
++            s->point[1]=x+d; s->score[1]=(uint32_t)s->seed; s->n=2;
++            if (s->score[1]>s->score[0])s->best=1;
++            s->target.focus=x+2*d;
++        } else if (i<2) s->target.focus=x+d;
++        else {
++            if(s->guard && s->local==AF_PREDICT){
++                /* A triplet that slid down is stored in visiting order. */
++                if(s->point[0]>x){
++                    uint32_t v=s->score[0];
++                    s->point[2]=s->point[0];s->score[2]=v;
++                    s->point[0]=x;s->score[0]=score;
++                    x=s->point[2];score=v;s->best=2-s->best;
++                }
++                /* The crest lies beyond an edge. Keep the two samples next
++                 * to it and take one more, instead of a new bracket. */
++                int beyond=s->best?x+d:s->point[0]-d;
++                if(s->best!=1 && beyond>=s->lo && beyond<=s->hi && ++s->prediction<6){
++                    if(s->best){
++                        s->point[0]=s->point[1];s->score[0]=s->score[1];
++                        s->point[1]=x;s->score[1]=score;
++                    }else{
++                        int at=s->point[0];uint32_t v=s->score[0];
++                        s->point[0]=s->point[1];s->score[0]=s->score[1];
++                        s->point[1]=at;s->score[1]=v;
++                    }
++                    s->n=2;s->best=s->score[1]>s->score[0];
++                    return af_want(s,beyond);
++                }
++                /* A level triplet in a scene with contrast sits on a shelf
++                 * beside the crest. Look once with a wider one. */
++                uint32_t edge=s->score[0]<score?s->score[0]:score;
++                if(d<24 && s->score[1]>=edge && 32ull*(s->score[1]-edge)<s->score[1]){
++                    d=af_clamp(3*d,24,(s->hi-s->lo)/4);
++                    s->fine=d;s->n=s->best=0;
++                    return af_want(s,af_clamp(s->point[1]-d,s->lo,s->hi-2*d));
++                }
++            }
++            s->stage=AF_VERIFY;
++            int64_t l=s->score[0],c=s->score[1],r=score;
++            int64_t den=2*(2*c-l-r);
++            int64_t num=(r-l)*d;
++            int off=den>0?(int)((num+(num<0?-den:den)/2)/den):0;
++            s->target.focus=den>0?s->point[1]+af_clamp(off,-d,d):s->point[s->best];
++            if (s->best!=1 && s->point[0]>s->lo && x<s->hi && (int64_t)s->score[s->best]*10>11*c)
++                s->ambiguous=1;
++            /* Normalise curvature by the actual sampling interval. */
++            int64_t span=s->hi-s->lo;
++            if (!s->rival && c>=6000 && s->local!=AF_EDGE &&
++                (s->point[0]==s->lo || x==s->hi) && den>0 && den*span*span>250*c*d*d)
++                s->ambiguous=1;
++            if (!s->rival && den>0 && den*span*span>330*c*d*d)
++                s->ambiguous=1;
++            if(s->local==AF_PREDICT && s->best!=1 && (num>den*d || num< -den*d)) {
++                /* The other peak tilted this cell. Re-bracket from its measured maximum. */
++                return af_refine(s,s->anchor,AF_SURVEY);
++            }
++            if(s->local==AF_PREDICT && den>0 && s->best==1 &&
++               !(s->guard && c>2ll*s->incumbent) &&
++               2*(num<0?-num:num)<=den*d) return 0;
++            if ((s->rival==AF_COMPARE || s->rival==AF_SURVEY) && s->local!=AF_EDGE) {
++                d=af_clamp((int)span/(c<6000?42:(s->alternate*3ull>s->incumbent?48:64)),1,24);
++                s->local=AF_EDGE; s->fine=d; s->n=s->best=0; s->stage=AF_FINE;
++                s->target.focus=af_clamp(s->target.focus-d,s->lo,s->hi-2*d);
++            } else if (s->local!=AF_EDGE && (s->best!=1 || s->point[0]==s->lo || x==s->hi)) {
++                if (s->score[s->best]>=4096) d=(d+1)/2;
++                s->local=AF_EDGE; s->fine=d; s->n=s->best=0; s->stage=AF_FINE;
++                s->target.focus=af_clamp(s->target.focus-d,s->lo,s->hi-2*d);
++            }
++        }
++        return 0;
++    }
++    if(s->local==AF_PROBE){
++        s->probeAt[i]=x; s->probeValue[i]=score;
++    }
++    if (s->local==AF_PROBE && !i && score<1600)
++        return af_survey(s,x);
++    if (s->local==AF_PROBE && i==1 && (score>=6000 || s->score[0]>=6000) &&
++        (2ull*score<s->score[0] || 2ull*s->score[0]<score))
++        return af_survey(s,x);
++    if (!i) { s->target.focus=af_clamp(x-d,s->lo,s->hi); return 0; }
++    if (i==1) { s->target.focus=af_clamp(s->origin+d,s->lo,s->hi); return 0; }
++    int k=s->best,m=s->point[k];
++    uint32_t top=s->score[k];
++    if (s->local==AF_PROBE) {
++        uint32_t bot=s->score[0];
++        for (int j=1;j<3;++j) if (s->score[j]<bot) bot=s->score[j];
++        /* Start the coverage pass before climbing a narrow maximum.
++         * For equally spaced probes compare the geometric mean of the
++         * sides with the centre. The absolute floor is evaluated independently. */
++        uint64_t center=(uint64_t)s->score[0]*s->score[0];
++        uint64_t sides=(uint64_t)s->score[1]*s->score[2];
++        int compact=(s->hi-s->lo)>20*d;
++        int narrow=sides*100<center*(compact?84:62);
++        uint64_t centreLimit=(top>=6000?100ull:105ull)*s->score[0];
++        int valley=centreLimit<100ull*s->score[1] && centreLimit<100ull*s->score[2];
++        if (valley || s->ambiguous || top<2048 || (top-bot)*64u<top || (top>=6000 && narrow) ||
++            (top>=4096 && (uint64_t)bot*10<3ull*top))
++            return af_survey(s,x);
++        s->direction=k==1?-1:k==2?1:0;
++        s->local=AF_RISE;
++    }
++    /* A strong rise out of a dim valley can hide a second basin. */
++    if (s->local==AF_CLIMB && top>=6000 && s->score[1]<6000 && top>3ull*s->score[1])
++        return af_survey(s,x);
++    if (s->direction && (s->local==AF_RISE || k==i)) {
++        int stride=af_clamp((s->hi-s->lo)/8,2*d,72);
++        int to=af_clamp(m+s->direction*stride,s->lo,s->hi);
++        if (to!=m) {
++            /* Keep the last ascending pair, including on a full traverse. */
++            int j=s->local==AF_RISE?0:1;
++            uint32_t prev=s->score[j]; int pos=s->point[j];
++            s->score[0]=prev; s->point[0]=pos;
++            s->score[1]=top; s->point[1]=m;
++            s->n=2; s->best=1; s->target.focus=to;
++            s->local=AF_CLIMB;
++            return 0;
++        }
++    }
++    if (s->local==AF_CLIMB && top>=6000) {
++        for(int t=0;t<3;t++){
++            int gap=s->point[t]-m;
++            if (gap<0) gap=-gap;
++            if (gap*8<=s->hi-s->lo && s->score[t]*100ull<top*46ull)
++                return af_survey(s,x);
++        }
++    }
++    /* A bounded vertex estimate followed by a symmetric triplet. */
++    int peak=af_peak(s);
++    if (m==s->lo || m==s->hi) {
++        int gap=s->local==AF_CLIMB?(m==s->lo?s->point[1]-m:m-s->point[1]):0;
++        if (gap>=2*d) peak+=m==s->lo?gap/4:-gap/4;
++    }
++    d=af_clamp((s->hi-s->lo)/(top<6000?28:36),1,24);
++    s->stage=AF_FINE; s->best=s->n=0; s->fine=d;
++    s->target.focus=af_clamp(peak-d,s->lo,s->hi-2*d);
++    if (top>=6000 && peak-m>=-3 && peak-m<=3 && m-d>=s->lo && m+d<=s->hi)
++        s->target.focus=m-d;
++    /* Reuse the settled summit only at the exact centre of this triplet. */
++    s->seed=s->target.focus+d==m?(int)top:0;
++    return 0;
++}
++
+ /* Return 0 for next settled sample, 1 for lock, <0 to discard ALL targets. */
+ static inline int af_frame(AfState *s,const AfPermit *live,AfTarget ack,uint32_t score) {
+     if (!s) return AF_INVALID;
+@@ -171,24 +1172,77 @@ static inline int af_frame(AfState *s,const AfPermit *live,AfTarget ack,uint32_t
+         uint64_t v=score, ref=s->baseline;
+         if (v*100<ref*65 || v*100>ref*150) s->changes++;
+         else if (v*100>=ref*80 && v*100<=ref*125) s->changes=0;
+-        if (s->changes<3) return 1;
++        if (s->changes<(s->local?(ref<4096?7u:5u):3u)) return 1;
++        if (s->local) { af_local(s,ack.focus); return 0; }
+         s->changes=s->n=0; s->best=0; s->stage=AF_COARSE;
+         s->target.focus=s->lo;
+         return 0;
+     }
++    if(s->spatial)return af_tap(s,ack.focus,score);
++    if(s->local && !s->guard)af_record(s,ack.focus,score);
++    if(s->resolving)return af_resolve(s,ack.focus,score);
+     if (s->stage==AF_VERIFY) {
+-        if (!score || (uint64_t)score*100 < (uint64_t)s->score[s->best]*92) {
++        if (s->local==AF_GRID && s->prediction) {
++            int diff=af_log(score>(unsigned)s->seed?score-(unsigned)s->seed:0)-s->prediction;
++            s->prediction=0;
++            if (diff< -28 || diff>28) return af_refine(s,s->anchor,AF_SURVEY);
++        }
++        if (s->rival==AF_COMPARE && (uint64_t)score*100 <= (uint64_t)s->incumbent*101) {
++            s->rival=AF_RETURN; s->target.focus=s->anchor;
++            return 0;
++        }
++        uint32_t check=s->rival==AF_RETURN?s->incumbent:s->score[s->best];
++        if (!score || (uint64_t)score*100 < (uint64_t)check*92) {
++            if (s->local && !s->rival) return af_survey(s,ack.focus);
+             s->stage=0; return AF_UNCERTAIN;
+         }
++        if (s->rival==AF_SURVEY && (uint64_t)s->alternate*2>=score) {
++            s->anchor=ack.focus; s->incumbent=score;
++            return af_refine(s,s->coarse,AF_COMPARE);
++        }
++        if (s->local && !s->rival && score<12000) {
++            uint32_t floor=score;
++            for(int t=0;t<3;t++)if(s->probeValue[t]<floor)floor=s->probeValue[t];
++            if (floor*100ull>=score*(score>6000?86ull:94ull) || (s->local==AF_EDGE && floor*5ull>=score*4ull))
++                s->ambiguous=1;
++        }
++        if(s->local && !s->rival && score>=6000){
++            int span=s->hi-s->lo;
++            for(int t=0;t<3;t++){
++                int gap=s->probeAt[t]-ack.focus;
++                int u=1000*(gap<0?-gap:gap)/span;
++                /* Soft lower envelope of the measured single-chart response,
++                 * evaluated only where the probes cover the peak's flank. */
++                /* An unusually flat outer skirt next to a sharp peak
++                 * is evidence of a second overlapping basin. */
++                if (u>=99 && u<=210 && s->local==AF_CLIMB &&
++                    s->probeValue[t]*(uint64_t)(1000+u*u/24) > (uint64_t)score*1000)
++                    s->ambiguous=1;
++                if (u<36 || u>240)continue;
++                uint64_t z=(uint64_t)u*u;
++                uint64_t weight=1000000+62*z+600*z*z/1000000;
++                if (s->probeValue[t]*weight<(uint64_t)score*1000000)
++                    s->ambiguous=1;
++            }
++        }
++        if (s->local && !s->rival && (s->ambiguous || score<2400))
++            return af_survey(s,ack.focus);
++        if(s->local && af_isolated(s,ack.focus,(int)score))
++            return af_resolve(s,ack.focus,score);
+         s->baseline=score; s->stage=AF_LOCK;
+         return 1;
+     }
++    if (s->local && s->local!=AF_GRID) {
++        if (s->n>=3) { s->stage=0; return AF_INVALID; }
++        return af_near(s,ack.focus,score);
++    }
++    if (s->local==AF_GRID) return af_sample_grid(s,ack.focus,score);
+     if (s->n>=11) { s->stage=0; return AF_INVALID; }
+     int i=(int)s->n++;
+     s->point[i]=ack.focus; s->score[i]=score;
+     if (score>s->score[s->best]) s->best=i;
+     int span=s->hi-s->lo;
+-    if (s->n<5) s->target.focus=s->lo+span*(int)s->n/4;
++    if (s->n<5) s->target.focus=s->lo+span*(s->reverse?4-(int)s->n:(int)s->n)/4;
+     else if (s->n<9) {
+         if (s->n==5) {
+             s->stage=AF_FINE; s->coarse=s->point[s->best];
+diff --git a/pdxcam-user/PdxCamFeedCore.h b/pdxcam-user/PdxCamFeedCore.h
+index 480ed21..9c5f51b 100755
+--- a/pdxcam-user/PdxCamFeedCore.h
++++ b/pdxcam-user/PdxCamFeedCore.h
+@@ -34,6 +34,7 @@ typedef struct PdxFeed {
+     int32_t  last_rc;
+     uint64_t pictures;
+     uint32_t options;           /* c31: status.flip >> 8, as of the last frame given back; bit 0 JPEG photos */
++    uint32_t ev_ok, ev_want, ev_word;   /* v36: the kernel has the exposure bias; wish + 1 of the next TAKE, 0 none; what came with the last frame */
+ } PdxFeed;
+ 
+ static inline void pdx_feed_init(PdxFeed *f, const PdxFeedOps *ops) { memset(f, 0, sizeof(*f)); f->ops = *ops; }
+@@ -88,15 +89,19 @@ static inline int pdx_feed_pull(PdxFeed *f, uint32_t wait_ms) {
+         if(s.lens!=(f->route&3u)||s.cleanup||s.stuck)return pdx_feed_fail(f,-5);
+         f->on = 1u;
+         f->options = s.flip >> 8;
++        f->ev_ok = (f->route & 3u) == PDX_MAIN888 && (s.flip & PDX_LIVE_HAS_EV);
++        f->ev_word = 0u;
+         f->sequence = 0u;
+     }
+     PdxCamLiveFrame p;
+-    const uint64_t wait = wait_ms;
++    const uint64_t wait = wait_ms | (uint64_t)(f->ev_ok && f->ev_want <= PDX_LIVE_EV_STEPS + 1u ? f->ev_want : 0u) << 16;
+     memset(&p, 0, sizeof(p));
+     int rc = f->ops.call(f->ops.ctx, PDX_CAM_LIVE_TAKE, &wait, 1u, &p, sizeof(p));
+     if (rc == 0) rc = p.rc;
+     if (rc == PDX_FEED_AGAIN) return PDX_FEED_NONE;
+     if (rc != 0) return pdx_feed_fail(f, rc);
++    f->ev_word = f->ev_ok ? p.mean >> 16 : 0u;
++    p.mean &= 0xffffu;                          /* nobody behind this sees the upper half */
+     const int ok = pdx_feed_frame_ok(f, &p);
+     if (ok) f->ops.picture(f->ops.ctx, &p, f->memory + p.offset);
+     PdxCamLiveStatus s;
+diff --git a/pdxcam-user/PdxCamLiveAbi.h b/pdxcam-user/PdxCamLiveAbi.h
+index eab10cc..6cc6850 100755
+--- a/pdxcam-user/PdxCamLiveAbi.h
++++ b/pdxcam-user/PdxCamLiveAbi.h
+@@ -28,6 +28,15 @@ typedef struct {
+ } WireReply;
+ #define PDX_CAM_LIVE_MEMORY      0u /* the only memory type: all buffers, read only */
+ #define PDX_CAM_LIVE_MAX_WAIT_MS 100u
++/* v36: bounded negative exposure bias of the main camera. PDX_LIVE_HAS_EV in status.flip says that the kernel knows it; an older one never sets the
++ * bit and refuses a TAKE with anything above the wait. Then every TAKE carries the wish, so it ends with the session or with the first TAKE without:
++ *   TAKE scalar 0 = wait ms | (quarter stops below the metered exposure + 1) << 16; 0 there: no wish, frames as before.
++ * While a wish or a rest of one is in force, frame.mean holds above its low 16 bits
++ *   bits 0-10  metered / applied exposure, 8.8: what really is in the sensor's registers, limits included
++ *   bit  11    settled: every row of this frame was exposed so. Clear: still old or already new, the picture has to tell. */
++#define PDX_LIVE_HAS_EV      0x80u
++#define PDX_LIVE_EV_STEPS    8u         /* -2 EV */
++#define PDX_LIVE_EV_SETTLED  0x800u
+ 
+ enum { PDX_CAM_LIVE_OFF = 0, PDX_CAM_LIVE_STARTING, PDX_CAM_LIVE_RUNNING, PDX_CAM_LIVE_STOPPING };
+ 
+diff --git a/pdxcam-user/PdxCamSensorFeed.mm b/pdxcam-user/PdxCamSensorFeed.mm
+index f26531d..fe00c58 100755
+--- a/pdxcam-user/PdxCamSensorFeed.mm
++++ b/pdxcam-user/PdxCamSensorFeed.mm
+@@ -13,6 +13,7 @@
+ #define restrict __restrict
+ #include "PdxCamRaw10.h"
+ #include "PdxGpuWhite.h"
++#include "V36Ev.h"
+ 
+ static const size_t kStrips = 8;
+ 
+@@ -40,6 +41,8 @@ static const uint32_t kFineWidth = 2688u;       // c38: zoomed in this far the 1
+ static LensGate gate;
+ static __weak PdxCamSensorFeed *selected;
+ @implementation PdxCamSensorFeed {
++    V35Meter _meter;
++    V36Ev _ev;
+     uint64_t _token;
+     PdxFeed         _feed;              // pull's queue only
+     io_connect_t    _port;
+@@ -116,6 +119,7 @@ static void feed_picture(void *ctx, const PdxCamLiveFrame *f, const uint8_t *raw
+     return 0;
+ }
+ - (void)_close {
++    _ev={};_feed.ev_want=0;
+     wireClear();
+     if (_map) IOConnectUnmapMemory64(_port, PDX_CAM_LIVE_MEMORY, mach_task_self(), _map);
+     if (_port) IOServiceClose(_port);
+@@ -166,13 +170,24 @@ static void feed_picture(void *ctx, const PdxCamLiveFrame *f, const uint8_t *raw
+             _guess.r += a * (r - _guess.r); _guess.b += a * (b - _guess.b); _guess.g = 1.0f; _guess.valid = 1u;
+         }
+         const PdxRawBalance *const grey = _balance.valid ? &_balance : &_guess;
++        // Former scalar bit selects legacy photo processing for same-scene A/B.
++        const bool modern=pdx_isp_hdr(options)&&!(options&(1u<<23));
++        float recover=0;
+         if((_feed.route&3u)==Main888){
+-            _boost=pdx_raw_boost(_boost,f->mean);
+-            pdx_raw_tables_boost(&_tables,f->black,grey,_boost);
++            // PDX_CAM_EV=0 turns the bias off for good; CAMHW ISP 3 1 1 for as long as it is set.
++            static const bool allowed=[]{const char *s=getenv("PDX_CAM_EV");return !s||strcmp(s,"0");}();
++            const bool on=allowed&&_slot&&modern&&_feed.ev_ok;
++            const unsigned want=v35Meter(image,_meter);
++            recover=_ev.step(_meter,_feed.ev_word,on,pdxFocusRead(false)==0||[PdxCamGpu taking]);
++            _feed.ev_want=on?_ev.want+1u:0u;
++            if(!(_generation%60))os_log_error(feed_log(),"v36 clip_bp=%u near=%u hot=%u request=%u ev_ok=%u want_x100=%u applied_ev_x100=%u settled=%d recover_x100=%u",
++                _meter.clip_ratio,_meter.near,_meter.hot,want,_feed.ev_ok,_ev.want*25u,v36AppliedX100(_feed.ev_word),(_feed.ev_word&PDX_LIVE_EV_SETTLED)!=0,unsigned(recover*100));
++            _boost=pdx_raw_boost(_boost,recover>1?uint32_t(f->mean*recover+.5f):f->mean);
++            pdx_raw_tables_boost(&_tables,f->black,grey,v36Exposure(_boost,recover));
+         }else pdx_raw_tables(&_tables, f->black, grey);
+         if (_slot) {
+             const PdxGpuPicture g = {_feed.route & 3u, f->width, f->height, f->stride, f->black, f->mean, f->flip, (_feed.route & 3u) == Main888 ? _boost : 1.0f,
+-                                     {_balance.r, _balance.g, _balance.b}, _balance.valid != 0u, balanced, {dark[0], dark[1], dark[2]}, cells};
++                                     {_balance.r, _balance.g, _balance.b}, _balance.valid != 0u, balanced, {dark[0], dark[1], dark[2]}, cells, modern, recover, _ev.moving!=0};
+             [gpu picture:&g in:_slot options:options];
+         }
+         ++_generation;
+diff --git a/pdxcam-user/PdxWireFeed.inc b/pdxcam-user/PdxWireFeed.inc
+index 70ea43b..ae64fc8 100644
+--- a/pdxcam-user/PdxWireFeed.inc
++++ b/pdxcam-user/PdxWireFeed.inc
+@@ -5,13 +5,14 @@
+ #include <time.h>
+ static os_unfair_lock wireLock=OS_UNFAIR_LOCK_INIT;
+ static WireFocus search;
++static bool aimed;
+ static unsigned aimX=32768,aimY=32768,revision=1,zoomFixed=256;
+ // LensPosition is a fraction of the calibrated span in millionths.
+ static int measured=-1,afState=-1;
+ void pdxAim(unsigned x,unsigned y){
+     if(x>65535||y>65535)return;
+     os_unfair_lock_lock(&wireLock);
+-    aimX=x;aimY=y;++revision;if(afState>=0)afState=0;
++    aimed=true;aimX=x;aimY=y;++revision;if(afState>=0)afState=0;
+     os_unfair_lock_unlock(&wireLock);
+ }
+ void pdxRescan(){
+@@ -36,13 +37,14 @@ bool pdxFocusNow(bool moved){
+ }
+ static void wireClear(){
+     os_unfair_lock_lock(&wireLock);
+-    measured=afState=-1;search={};aimX=aimY=32768;zoomFixed=256;++revision;
++    measured=afState=-1;search={};aimed=false;aimX=aimY=32768;zoomFixed=256;++revision;
+     os_unfair_lock_unlock(&wireLock);
+ }
+ static void wireSample(io_connect_t port,const PdxCamLiveFrame *f,const uint8_t *pixels){
+     os_unfair_lock_lock(&wireLock);
+     unsigned x=aimX,y=aimY,ver=revision,z=zoomFixed;
+     bool rescan=ver!=search.serial;
++    const bool wantTile=aimed && (rescan || !search.af.stage || search.af.spatial);
+     unsigned target=(!rescan&&afState==0&&search.target>=0&&search.target<=1023)?(unsigned)search.target+1:0;
+     os_unfair_lock_unlock(&wireLock);
+     AfRoi roi={pixels,f->bytes,f->stride,f->width,f->height,0,0,0,0,6,1};
+@@ -51,12 +53,14 @@ static void wireSample(io_connect_t port,const PdxCamLiveFrame *f,const uint8_t
+     uint64_t in[]={f->sequence,score|((uint64_t)rescan<<32)|((uint64_t)target<<33)};
+     WireReply r={};size_t n=sizeof r;
+     if(IOConnectCallMethod(port,PDX_CAM_LIVE_WIRE,in,2,nullptr,0,nullptr,nullptr,&r,&n)||n!=sizeof r){wireClear();return;}
++    const unsigned centerScore=(!r.rc && r.armed==1 && (r.sensor==563||r.sensor==888))?wireCenter(roi):0;
++    const unsigned tile=wantTile && centerScore ? wireTile(roi) : 0;
+     os_unfair_lock_lock(&wireLock);
+     if(r.events&SH_FOCUS){search.hold=1;search.target=-1;++revision;}
+     if(r.events&(SH_UP|SH_UNLOCK))search.hold=0;
+     int before=afState;
+     if(ver==revision){
+-        afState=wireFocusStep(search,r,ver,score);
++        afState=wireFocusStep(search,r,ver,score,f->mean,centerScore,tile);
+         measured=afState>=0&&r.high>r.low?(r.position-r.low)*1000000/(r.high-r.low):-1;
+         if(afState<0)search.serial=ver;
+     }
+diff --git a/pdxcam-user/PdxWireFocus.h b/pdxcam-user/PdxWireFocus.h
+index ea31e92..3002040 100644
+--- a/pdxcam-user/PdxWireFocus.h
++++ b/pdxcam-user/PdxWireFocus.h
+@@ -3,8 +3,18 @@
+ #include "PdxCamLiveAbi.h"
+ struct WireFocus {
+     AfState af;
+-    unsigned x,y,serial,epoch,hold;
++    unsigned x,y,serial,epoch,hold,mean,grace,cooldown;
+     int target,state;
++    unsigned prevWide,prevCenter;
++    unsigned lowCenter,highCenter;
++    // Shallow crest: samples still to repeat, and their range.
++    unsigned proof,proofLow,proofHigh,proofWait;
++    // All samples of this hold: count, last value, range, sum, and summed step between neighbours.
++    unsigned held,heldLast,heldLow,heldHigh;
++    uint64_t heldSum,heldStep,heldScore;
++    // Where to rest if nothing locks: the sharpest stop, or the start.
++    unsigned bestScore,parked,parkScore,parkChanges,unsettled,retried,exposed;
++    int home,bestAt,parkAt;
+ };
+ static inline bool wireRoi(AfRoi &r,unsigned x,unsigned y,unsigned flip,unsigned zoomQ){
+     if(x>65535||y>65535||r.w<64||r.h<64||r.w>16384||r.h>16384||zoomQ<256||zoomQ>8192)return false;
+@@ -18,21 +28,162 @@ static inline bool wireRoi(AfRoi &r,unsigned x,unsigned y,unsigned flip,unsigned
+     r.y=(unsigned)af_clamp((int)((r.h-vh)/2+y*vh/65535)-(int)r.height/2,0,(int)(r.h-r.height))&~1u;
+     return true;
+ }
++// Compare the central half-width to the original ROI. Keep the owner score
++// unchanged. Only settled samples from the same request may vote on a conflict.
++static inline unsigned wireCenter(AfRoi r) {
++    if (r.width<32 || r.height<32) return 0;
++    r.x+=(r.width/4)&~3u; r.y+=(r.height/4)&~1u;
++    r.width/=2; r.height/=2;
++    uint32_t score=0;
++    return af_tenengrad(&r,&score)?0:score;
++}
++// One quarter of the width and height of the original tap window.
++static inline unsigned wireTile(AfRoi r) {
++    if(r.width<64 || r.height<64 || r.x>r.w || r.y>r.h ||
++       r.width>r.w-r.x || r.height>r.h-r.y)return 0;
++    r.x+=(r.width*3/8)&~3u;r.y+=(r.height*3/8)&~1u;
++    r.width/=4;r.height/=4;r.step=2;
++    uint32_t score=0;
++    return af_tenengrad(&r,&score)?0:score;
++}
++static inline bool wireOppose(unsigned x,unsigned y,unsigned a,unsigned b) {
++    return x && y && a && b && (uint64_t)x*10>11ull*y && (uint64_t)a*10>11ull*b;
++}
++// Extrapolate one octave in log window size. The centre ROI is
++// halfway between the wide and tile widths in that coordinate.
++// Saturate a negative predicted response rather than wrapping it.
++static inline unsigned wireDetail(unsigned wide,unsigned mid){
++    return 2*mid>wide?2*mid-wide:1;
++}
++/* With two real windows, use a centre-surround contrast metric.
++ * If the surround dominates, keep some of the observed centre
++ * response. Double differences must not create a false black level. */
++static inline unsigned wireSubject(unsigned wide,unsigned center){
++    if(!center || center>34000000u || wide>34000000u)return wide;
++    unsigned detail=wireDetail(wide,center);
++    if(detail<center/4)detail=center/4;
++    return detail>34000000u?34000000u:detail;
++}
++enum { WIRE_PROOF=12, WIRE_HOLD=36, WIRE_MOVING=1, WIRE_PARKED=2 };
++static inline void wireSpan(WireFocus &f,unsigned contrast,unsigned score,int at,bool fresh){
++    if(fresh){f.lowCenter=f.highCenter=contrast;f.bestScore=score;f.bestAt=at;return;}
++    if(contrast>f.highCenter)f.highCenter=contrast;
++    if(contrast<f.lowCenter)f.lowCenter=contrast;
++    if(score>f.bestScore){f.bestScore=score;f.bestAt=at;}
++}
++/* Stay on one stop and watch it. Reached from a finished search, so the
++ * stage is already that of a lock. No score is carried over. */
++static inline int wireHold(WireFocus &f,int at){
++    f.af.stage=AF_LOCK;f.af.spatial=0;f.af.changes=0;
++    f.af.target.focus=f.target=at;
++    f.proof=WIRE_PROOF;f.proofLow=~0u;f.proofHigh=f.proofWait=f.held=0;f.heldSum=f.heldStep=f.heldScore=0;
++    return f.state=0;
++}
++/* Scan once, then rest. Scanning the same scene again gives the same answer,
++ * and the last stop of a scan is a hard end, i.e. out of focus. */
++static inline int wireGiveUp(WireFocus &f){
++    const bool shallow=(f.highCenter-f.lowCenter)*12ull<f.highCenter;
++    if(!f.proof&&!shallow)return wireHold(f,f.bestAt);
++    f.af.stage=0;f.proof=0;
++    if(f.unsettled && !f.retried){f.retried=1;f.cooldown=30;return f.state=AF_UNCERTAIN;}
++    f.parked=WIRE_MOVING;
++    f.parkAt=shallow?f.home:f.bestAt;
++    f.target=f.parkAt;
++    return f.state=0;
++}
++/* The search looked at many stops and kept the best, so on a blank scene the
++ * best is luck: held still, the mean falls back to the middle of the range
++ * seen. On a real crest it stays near the top, however noisy one frame is.
++ * mean >= low + MEAN% of the range; range >= SNR times the frame noise,
++ * which is the mean step between neighbours / 1.13. All of the hold within
++ * 1/WIRE_WIDE of its top, or the light itself is moving. */
++enum { WIRE_MEAN=65, WIRE_SNR=6, WIRE_WIDE=4 };
++static inline bool wireHigh(const WireFocus &f){
++    return 100*f.heldSum>=(uint64_t)f.held*(100ull*f.lowCenter+(uint64_t)WIRE_MEAN*(f.highCenter-f.lowCenter));
++}
++static inline bool wireClear(const WireFocus &f){
++    return (f.heldHigh-f.heldLow)*(uint64_t)WIRE_WIDE<=f.heldHigh &&
++        113ull*(f.highCenter-f.lowCenter)*(f.held-1)>=100ull*WIRE_SNR*f.heldStep;
++}
++static inline int wireProve(WireFocus &f,unsigned value,unsigned score){
++    if(f.held)f.heldStep+=value>f.heldLast?value-f.heldLast:f.heldLast-value;
++    if(!f.held||value<f.heldLow)f.heldLow=value;
++    if(!f.held||value>f.heldHigh)f.heldHigh=value;
++    f.held++;f.heldLast=value;f.heldSum+=value;f.heldScore+=score;
++    if(value<f.proofLow)f.proofLow=value;
++    if(value>f.proofHigh)f.proofHigh=value;
++    const unsigned range=f.proofHigh-f.proofLow,seen=f.highCenter-f.lowCenter;
++    // After an exposure step the range seen by the search is on another scale.
++    const bool scaled=!f.proofWait;
++    bool lock=false;
++    if(range*12ull>f.proofHigh || range*2ull*f.highCenter>(uint64_t)f.proofHigh*seen){
++        f.proof=WIRE_PROOF;f.proofLow=f.proofHigh=value;    // Start the quiet window again from here.
++    }else if(!--f.proof)lock=!scaled||wireHigh(f);
++    // Noise alone never spans a factor of three. A shallow crest needs the full hold.
++    if(!lock && scaled && (f.held>=WIRE_HOLD || (f.held>=WIRE_PROOF && f.highCenter>3ull*f.lowCenter)))
++        lock=wireHigh(f)&&wireClear(f);
++    if(lock){f.proof=0;f.af.baseline=(unsigned)(f.heldScore/f.held);return f.state=1;}
++    if(!f.proof)f.proof=1;  // Still a hold: giving up from here must not start another.
++    if(f.held>=WIRE_HOLD)return wireGiveUp(f);
++    f.target=f.af.target.focus;return f.state=0;
++}
+ // Only a real, measured acknowledgement can close the loop. A score alone is not a lock.
+-static inline int wireFocusStep(WireFocus &f,const WireReply &r,unsigned serial,unsigned score){
++static inline int wireFocusStep(WireFocus &f,const WireReply &r,unsigned serial,unsigned score,unsigned mean=0,unsigned center=0,unsigned tile=0){
++    // The grace runs out while the lens moves; the change itself is kept for the next settled sample.
++    if(mean && f.mean && (mean*8>f.mean*9 || mean*9<f.mean*8)){f.grace=3;f.exposed=1;}
++    f.mean=mean;
++    const bool ae=f.grace!=0; if(ae)--f.grace;
+     f.target=-1;
+-    if(r.rc==1&&r.armed==1&&r.epoch==f.epoch&&f.serial==serial&&f.af.stage){
+-        f.target=f.af.target.focus;return f.state=0;
++    if(r.rc==1&&r.armed==1&&r.epoch==f.epoch&&f.serial==serial){
++        if(f.parked){
++            if(f.parked==WIRE_PARKED)return f.state=-1;
++            f.target=f.parkAt;return f.state=0;
++        }
++        if(f.af.stage){f.target=f.af.target.focus;return f.state=0;}
+     }
+     if(r.rc||r.armed!=1||!r.epoch||(r.sensor!=563&&r.sensor!=888)||r.position<r.low||r.position>r.high){
+-        f.state=-1;f.af.stage=0;return -1;
++        f.state=-1;f.af.stage=0;f.parked=f.proof=0;return -1;
+     }
++    if(f.cooldown&&f.serial==serial&&f.epoch==r.epoch){--f.cooldown;return f.state=-1;}
++    f.cooldown=0;
+     AfPermit p={r.sensor,0,r.epoch,r.version,r.version,r.checksum,r.checksum,r.low,r.high,0,0};
+     if(!af_ok(&p)||(p.lens==563&&p.high>1023)){f.af.stage=0;return f.state=-1;}
++    unsigned wide=score;
++    if(f.serial!=serial||f.epoch!=r.epoch||f.af.p.lens!=r.sensor)f.parked=f.retried=0;
++    if(f.parked){
++        const unsigned now=center?(unsigned)(((uint64_t)wide+center)/2):wide;
++        if(f.parked==WIRE_MOVING){
++            if(r.position!=f.parkAt){f.target=f.parkAt;return f.state=0;}
++            f.parked=WIRE_PARKED;f.parkScore=now;f.parkChanges=0;
++            return f.state=AF_UNCERTAIN;
++        }
++        // Same loss-of-focus rule as a lock: only a lasting change searches again.
++        if(now*100ull<f.parkScore*65ull||now*100ull>f.parkScore*150ull)f.parkChanges++;
++        else if(now*100ull>=f.parkScore*80ull&&now*100ull<=f.parkScore*125ull)f.parkChanges=0;
++        if(f.parkChanges<7)return f.state=-1;
++        f.parked=f.retried=0;
++    }
++    const bool spatial=tile && center && tile<=34000000u && center<=34000000u && wide<=34000000u;
++    if(center)score=(unsigned)(((uint64_t)wide+center)/2);
+     if(!f.af.stage||f.epoch!=r.epoch||f.serial!=serial||f.af.p.lens!=r.sensor){
+-        f.serial=serial;f.epoch=r.epoch;
++        f.serial=serial;f.epoch=r.epoch;f.proof=0;f.unsettled=ae;f.exposed=0;
++        if(!f.retried)f.home=r.position;
+         if(af_begin(&f.af,&p,0,nullptr,0))return f.state=-1;
+-        f.target=f.af.target.focus;return f.state=0;
++        af_local(&f.af,r.position);
++        /* Latch the metric per request. Never change the scale after
++         * falling back from a tile or between search and tracking. */
++        f.af.centreOnly=!tile && center && center<=34000000u && wide<=34000000u;
++        if(f.af.centreOnly)score=wireSubject(wide,center);
++        wireSpan(f,f.af.centreOnly?center:score,score,r.position,true);
++        // Only a requested spatial measurement starts this path. A single
++        // coincident reading does not establish a uniform scene.
++        if(spatial && !ae && r.high-r.low>=64){
++            f.af.spatial=AF_SCOUT;f.af.tile=tile;f.af.detail=wireDetail(wide,center);
++        }
++        f.prevWide=wide; f.prevCenter=center;
++        f.state=af_frame(&f.af,&p,{0,r.position},score);
++        if(!f.state)f.target=f.af.target.focus;
++        return f.state;
+     }
+     if(f.af.p.version!=p.version||f.af.p.checksum!=p.checksum||f.af.p.low!=p.low||f.af.p.high!=p.high){
+         f.af.stage=0;return f.state=-1;
+@@ -42,8 +193,51 @@ static inline int wireFocusStep(WireFocus &f,const WireReply &r,unsigned serial,
+         f.target=f.af.target.focus;
+         return f.state=0;
+     }
+-    if(f.hold&&f.af.stage==AF_LOCK)return f.state=1;
++    if((ae||f.hold)&&f.af.stage==AF_LOCK&&!f.proof){f.af.changes=0;return f.state=1;}
++    if(!ae && f.af.stage==AF_COARSE &&
++       (wireOppose(wide,f.prevWide,f.prevCenter,center) ||
++        wireOppose(f.prevWide,wide,center,f.prevCenter))) f.af.ambiguous=1;
++    f.prevWide=wide; f.prevCenter=center;
++    if(f.af.centreOnly){
++        if(!center || center>34000000u || wide>34000000u){
++            f.af.stage=0;return f.state=-1;
++        }
++        score=wireSubject(wide,center);
++    }
++    // The derived contrast triples the noise. Repeat the measured window.
++    const bool fresh=ae||f.exposed;f.exposed=0;
++    if(f.proof && fresh && ++f.proofWait<=30){
++        // Exposure moved under the check: start it over, a bounded number of times.
++        f.proof=WIRE_PROOF;f.proofLow=~0u;f.proofHigh=f.held=0;f.heldSum=f.heldStep=f.heldScore=0;
++        f.target=f.af.target.focus;return f.state=0;
++    }
++    if(f.proof)return wireProve(f,f.af.centreOnly?center:score,score);
++    // Scores from two exposures do not compare.
++    if(f.af.stage!=AF_LOCK){
++        f.unsettled|=fresh;
++        wireSpan(f,f.af.centreOnly?center:score,score,r.position,fresh);
++    }
++    if(f.af.spatial){
++        f.af.tile=spatial&&!ae?tile:0;
++        f.af.detail=f.af.tile?wireDetail(wide,center):0;
++    }
++    const bool confirming=f.af.stage==AF_VERIFY,held=f.af.stage==AF_LOCK;
+     f.state=af_frame(&f.af,&p,{0,r.position},score);
++    /* Derived contrast alone must not validate a search. Demand
++     * independent contrast in the actual central measurement, or,
++     * for a shallow crest, a reading that stays put at the crest. */
++    if((f.af.centreOnly||f.af.guard) && confirming && f.state==1 && f.highCenter<=2ull*f.lowCenter){
++        if(!f.af.rival)f.state=af_survey(&f.af,r.position);
++        else return wireHold(f,r.position);
++    }
++    /* Never settle for less than a stop already measured. */
++    if((f.af.centreOnly||f.af.guard) && confirming && f.state==1 && score*100ull<92ull*f.bestScore)
++        return wireHold(f,f.bestAt);
++    // Focus was lost: a new search, with nothing kept from the old scene.
++    if(held && !f.state){f.home=r.position;f.unsettled=ae;f.retried=0;}
++    if(!f.state && f.af.local==AF_PROBE && !f.af.n)
++        wireSpan(f,f.af.centreOnly?center:score,score,r.position,true);
++    if(f.state==AF_UNCERTAIN)return wireGiveUp(f);
+     if(!f.state)f.target=f.af.target.focus;
+     return f.state;
+ }
+diff --git a/pdxcam-user/V35Meter.h b/pdxcam-user/V35Meter.h
+new file mode 100644
+index 0000000..1ceb021
+--- /dev/null
++++ b/pdxcam-user/V35Meter.h
+@@ -0,0 +1,65 @@
++#pragma once
++#include "PdxCamRaw10.h"
++// Every tile samples 16 Bayer cells. Clip is any channel at the ADC ceiling,
++// luma is a green-weighted RAW proxy. Ratios in parts per ten thousand.
++struct V35Meter {
++    uint8_t hist[256][16],clip[256];
++    uint16_t sum[256];
++    unsigned clip_ratio,hot,bright,dark,mean;
++    unsigned near;      // v36: cells that would clip a quarter stop up, per ten thousand
++};
++inline unsigned v35Meter(const PdxRawImage &im,V35Meter &m) {
++    m={};
++    if(!im.raw||im.width<128||im.height<128||im.width>4224||im.height>3024||
++       (im.width&3)||im.stride<im.width/4*5||im.black>512)return 0;
++    unsigned clipped=0,total=0,close=0;
++    const unsigned nearly=im.black+(1016-im.black)*215/256;
++    for(unsigned y=0;y<64;y++)for(unsigned x=0;x<64;x++){
++        unsigned i=((2*x+1)*im.width/128)&~1u,j=((2*y+1)*im.height/128)&~1u;
++        unsigned a=pdx_raw_pixel(&im,i,j),b=pdx_raw_pixel(&im,i+1,j);
++        unsigned c=pdx_raw_pixel(&im,i,j+1),d=pdx_raw_pixel(&im,i+1,j+1);
++        unsigned k=(y/4)*16+x/4,l=(a+b+c+d+2)/4;
++        ++m.hist[k][l/64]; unsigned dn=l>im.black?l-im.black:0;
++        total+=dn;m.sum[k]+=dn;
++        close+=a>=nearly||b>=nearly||c>=nearly||d>=nearly;
++        if(a>=1016||b>=1016||c>=1016||d>=1016){++m.clip[k];++clipped;}
++    }
++    for(unsigned k=0;k<256;k++){
++        const uint8_t *h=m.hist[k];
++        m.hot+=m.clip[k]>=4;
++        m.bright+=h[12]+h[13]+h[14]+h[15]>=3;
++        m.dark+=h[0]+h[1]+h[2]+h[3]>=8;
++    }
++    m.near=(close*10000+2048)/4096;
++    m.mean=total/4096;m.clip_ratio=(clipped*10000+2048)/4096;
++    if(m.mean<75||m.dark<16||m.hot<2||m.clip_ratio<120)return 0;
++    return m.clip_ratio>=600?2:1;
++}
++// Live v2 has no exposure setter or line/gain readback. This is a request,
++// never a claim of applied EV. Qualify only an observed drop with persistent
++// highlights and six stable frames. Do not attenuate already clipped pixels.
++struct V35Watch {
++    unsigned reference,ev,age,last,stable;
++    uint8_t clean[256];
++    float step(const V35Meter &m,unsigned want){
++        if(!ev&&want){
++            ev=want;
++            for(unsigned k=0;k<256;k++){
++                clean[k]=!m.clip[k]&&m.sum[k]>=16*48;
++                if(clean[k])reference+=m.sum[k];
++            }
++        }
++        if(!ev)return 0;
++        unsigned now=0;
++        for(unsigned k=0;k<256;k++)if(clean[k])now+=m.sum[k];
++        if(++age>45||!m.bright||m.mean<32||!now||!reference){*this={};return 0;}
++        if(now*10>reference*6||now*5<reference||m.clip_ratio>100||
++           now*10>last*11||last*10>now*11)stable=0;
++        else ++stable;
++        last=now;
++        if(stable<5)return 0;
++        stable=5;
++        age=0;
++        return float(reference)/float(now);
++    }
++};
+diff --git a/pdxcam-user/V36Ev.h b/pdxcam-user/V36Ev.h
+new file mode 100644
+index 0000000..7bd6949
+--- /dev/null
++++ b/pdxcam-user/V36Ev.h
+@@ -0,0 +1,70 @@
++#pragma once
++// v36: closes the loop V35Watch could only watch. The kernel (PdxCamLiveAbi.h, PDX_LIVE_HAS_EV) takes quarter stops off the metered exposure of the main
++// camera and says with every frame how much really is off. Nothing here is guessed from the picture except which side of a change a frame is on.
++#include "PdxCamLiveAbi.h"
++#include "V35Meter.h"
++#include "V36Exposure.h"
++#include <algorithm>
++#include <cmath>
++inline unsigned v36AppliedX100(uint32_t word){          // applied_ev_x100: how far below the meter, 0..200
++    const unsigned r=word&0x7ffu;
++    return r>256u?unsigned(std::lround(100.0*std::log2(r/256.0))):0u;
++}
++struct V36Ev {
++    static constexpr unsigned kEngage=120,kDone=40,kFree=20;    // clipped cells per ten thousand: start, stop going down, expected after a step back
++    static constexpr unsigned kCalm=90,kCalmMost=1440,kStuck=16,kFreeze=150;
++    unsigned want=0;                    // quarter stops, the wish of the next TAKE
++    float gain=0;                       // of the last frame: 0 nothing taken off
++    unsigned hot=0,calm=0,wait=kCalm,since=1u<<20,stuck=0,frozen=0,moving=0,top=PDX_LIVE_EV_STEPS;
++    float settledGain=1;
++    uint16_t sum[256]={};uint8_t clean[256]={};
++    // on: the ISP that can use it is selected and the kernel has it. freeze: a lens is searching or a picture is being taken.
++    float step(const V35Meter &m,uint32_t word,bool on,bool freeze){
++        const bool known=(word&0x7ffu)>=256u,settled=!known||(word&PDX_LIVE_EV_SETTLED);
++        const float now=known?float(word&0x7ffu)/256.f:1.f;
++        if(!known&&!on){*this={};return 0;}
++        const float is=settled?now:_side(m,now);
++        if(settled){
++            settledGain=now;moving=0;
++            for(unsigned k=0;k<256;k++){clean[k]=!m.clip[k]&&m.sum[k]>=16*24;sum[k]=m.sum[k];}
++        }else ++moving;
++        gain=is>1.004f?is:0.f;
++        if(!on){want=0;hot=calm=0;return gain;}
++        if(since<1u<<20)++since;
++        frozen=freeze?std::min(frozen+1,kFreeze+1):0;
++        if(!settled||(frozen&&frozen<=kFreeze)){if(!settled)hot=calm=0;return gain;}
++        const unsigned applied=v36AppliedX100(word);
++        if(applied+12<want*25){                         // the kernel is on its way, or at a limit of the sensor
++            if(++stuck<kStuck)return gain;
++            top=want=(applied+12)/25;                   // no more to be had in this light
++        }
++        stuck=0;
++        const bool scene=want||(m.mean>=20&&m.dark>=16&&m.hot>=2);     // first request only for a scene that has both ends; how dark the rest is no longer matters: what is taken off is known and put back
++        const bool over=m.clip_ratio>=(want?kDone+1:kEngage);
++        if(scene&&over&&want<top){
++            calm=0;
++            if(++hot>=(want?2u:6u)){
++                hot=0;
++                if(since<240)wait=std::min(wait*4,kCalmMost);           // had only just been given back: next time later
++                want=std::min(top,want+(m.clip_ratio>=600?2u:1u));
++            }
++            return gain;
++        }
++        hot=0;
++        // Cells that would clip a quarter stop up. Only then, and only after a while, a quarter stop comes back.
++        const bool room=want&&m.clip_ratio<=kDone&&m.near<=kFree;
++        calm=room?calm+1:0;
++        if(calm>=wait){calm=0;--want;since=0;top=PDX_LIVE_EV_STEPS;}
++        if(!want&&since>1800)wait=kCalm;
++        return gain;
++    }
++private:
++    // Between a write and the settled mark a frame may still be old. Tiles that were clean before tell: nearer to no change, or to the change.
++    float _side(const V35Meter &m,float now)const{
++        if(moving>=3)return now;
++        unsigned a=0,b=0;
++        for(unsigned k=0;k<256;k++)if(clean[k]&&!m.clip[k]){a+=sum[k];b+=m.sum[k];}
++        const float change=settledGain/now-1.f,seen=a>4096?float(b)/float(a)-1.f:change;
++        return std::abs(seen)<std::abs(change)*.5f||(seen>0)!=(change>0)?settledGain:now;
++    }
++};
+diff --git a/pdxcam-user/V36Exposure.h b/pdxcam-user/V36Exposure.h
+new file mode 100644
+index 0000000..97c247c
+--- /dev/null
++++ b/pdxcam-user/V36Exposure.h
+@@ -0,0 +1,6 @@
++#pragma once
++#include <algorithm>
++// What the picture is multiplied by. boost: pdx_raw_boost() of the mean as metered, that is with the bias put back.
++inline float v36Exposure(float boost,float recover){
++    return std::clamp((boost>=1.f?boost:1.f)*(recover>1.f?recover:1.f),1.f,8.f);
++}
+diff --git a/pdxcam-user/gpu/PdxCamGpu.h b/pdxcam-user/gpu/PdxCamGpu.h
+index 93f05bc..d545fb9 100755
+--- a/pdxcam-user/gpu/PdxCamGpu.h
++++ b/pdxcam-user/gpu/PdxCamGpu.h
+@@ -17,6 +17,9 @@ typedef struct PdxGpuPicture {      /* what the sensor gave */
+     float white[3];                 /* c38: r, g, b of the CPU converter for the same picture */
+     BOOL whiteValid, whiteFresh;    /* measured at all; measured in this very picture */
+     float dark[3]; uint32_t darkCells;  /* c38: pdx_raw_dark(); 0 cells: not looked at */
++    bool modern;
++    float recover;                    // v36: times the kernel exposed this frame below its meter, 0 not at all
++    bool moving;                      // v36: its exposure is on the way somewhere
+ } PdxGpuPicture;
+ typedef struct PdxGpuOut {          /* a locked 420 surface */
+     uint8_t *y, *uv;
+@@ -29,6 +32,8 @@ typedef struct PdxGpuOut {          /* a locked 420 surface */
+ @interface PdxCamGpu : NSObject
+ + (instancetype)shared;
+ - (uint64_t)streamEpoch;
++// v36: a photo waits for its burst or copies it. The exposure must not start to move now.
+++ (BOOL)taking;
+ - (BOOL)takePhoto:(const PdxGpuOut *)target hdr:(BOOL)hdr zoom:(float)zoom;
+ /* The first call starts the shader compiler in the background. YES once the pipelines are there and nothing has failed. */
+ - (BOOL)readyFor:(uint32_t)options;
+diff --git a/pdxcam-user/gpu/PdxCamGpu.mm b/pdxcam-user/gpu/PdxCamGpu.mm
+index d69842e..a6828a6 100755
+--- a/pdxcam-user/gpu/PdxCamGpu.mm
++++ b/pdxcam-user/gpu/PdxCamGpu.mm
+@@ -13,6 +13,7 @@
+ #include <unistd.h>
+ #include "Config.h"
+ #include "Quad.metal"
++#include "../V36Exposure.h"
+ #include "Source.inc"       // metalShared, metalIsp, metalMerge, metalCooperative
+ #define restrict __restrict
+ #include "PdxCamRaw10.h"
+@@ -24,15 +25,17 @@
+ static std::atomic<unsigned> v3Style{0};
+ static std::atomic<bool> v3Ldc{true};
+ static V3Once v3Warm;
++static std::atomic<bool> v36Taking{false};
+ 
+ typedef id<MTLBuffer> Buf;
+ typedef NSDictionary<NSString *, id<MTLComputePipelineState>> Pipes;
+ struct FitArgs {int dw, dh, ss, ds;};
++#include "V36Night.h"
+ #ifndef PDX_PHOTO_FRAMES
+ #define PDX_PHOTO_FRAMES 6
+ #endif
+-static const NSUInteger kBurst = PDX_PHOTO_FRAMES, kSlots = kBurst+2;
+-static_assert(kBurst>=6 && kBurst<=8);
++static const NSUInteger kBurst = PDX_PHOTO_FRAMES, kMost = std::max<NSUInteger>(kBurst,kV36Most), kSlots = kMost+2;
++static_assert(kBurst>=6 && kMost<=8);
+ static const uint64_t kLiveWait = 700, kBurstWait = 2500, kWarmWait = 60000, kMergeLimit = 8000;      // ms
+ static const uint64_t kCompileWait = 6000;                    // c38: ms a photo waits for the merge to be compiled
+ static const uint32_t kFineWidth = 2304;                      // c38: zoomed in this far the 12 MP picture itself is developed: 4 MP, about 20 ms
+@@ -198,7 +201,8 @@ static int blocks(int n) {return (n + 7) / 8;}
+     pthread_mutex_t _drawing;                   // _work and its caches; taken before _lock
+     NSMutableArray<Buf> *_slots;
+     NSMutableArray<Buf> *_ring;                 // oldest first; the last one is the newest picture
+-    uint32_t _means[kBurst];
++    uint32_t _means[kMost];
++    NSUInteger _burst;                          // v36: pictures a photo takes, kBurst or, in the dark, kMost; 0 before the first picture
+     size_t _slotBytes;
+     PdxGpuPicture _now;
+     uint32_t _options;
+@@ -327,6 +331,7 @@ static int blocks(int n) {return (n + 7) / 8;}
+                  merged?"merged":ok?"single":"refused",hdr,int(100*zoom),(now_us()-from)/1000u,footprint_mb(),t[0],t[1],t[2],t[3],t[4],now_us()/1000u);
+     return ok;
+ }
+++ (BOOL)taking {return v36Taking.load(std::memory_order_relaxed);}
+ - (uint64_t)streamEpoch {
+     pthread_mutex_lock(&_lock);const uint64_t value=_epoch;pthread_mutex_unlock(&_lock);
+     return value;
+@@ -336,7 +341,7 @@ static int blocks(int n) {return (n + 7) / 8;}
+     pthread_mutex_lock(&_lock);
+     if (_slotBytes != bytes) {++_epoch;if(_bursting)_copied=YES;[_slots removeAllObjects]; [_ring removeAllObjects]; _slotBytes = bytes;}
+     // Until the copy retires keep the snapshot frozen. Afterwards retain one moving preview frame.
+-    const NSUInteger keep = !_copied && pdx_isp_hdr(options) ? kBurst : 1u;
++    const NSUInteger keep = !_copied && pdx_isp_hdr(options) ? std::max(kBurst,_burst) : 1u;
+     if (!_bursting||_copied) while (_ring.count > keep) [_ring removeObjectAtIndex:0];
+     for (Buf b in _slots) if (b != _held && [_ring indexOfObjectIdenticalTo:b] == NSNotFound) {free = b; break;}
+     if (!free && !_dead && (!_copied||v3Room(bytes)) && _slots.count < (keep == 1u ? (_held ? 4u : 3u) : kSlots)) {
+@@ -372,12 +377,13 @@ static int blocks(int n) {return (n + 7) / 8;}
+     _white.sigmaDark += c * (w.sigmaDark - _white.sigmaDark);
+     _white.sigmaMid = _white.sigmaMid > 0 ? _white.sigmaMid + c * (w.sigmaMid - _white.sigmaMid) : w.sigmaMid;
+     _whiteKnown = YES;
+-    const NSUInteger keep = !_copied && pdx_isp_hdr(options) ? kBurst : 1u;
+-    if (_bursting && !_copied && _ring.count == kBurst + 1u) [_ring removeLastObject];
++    if (!_bursting) _burst = p->modern ? std::max<NSUInteger>(kBurst,v36Frames(unsigned(_burst),_white.sigmaDark)) : kBurst;
++    const NSUInteger keep = !_copied && pdx_isp_hdr(options) ? _burst : 1u;
++    if (_bursting && !_copied && _ring.count == _burst + 1u) [_ring removeLastObject];
+     [_ring addObject:slot];
+     if (!_bursting||_copied) while (_ring.count > keep) [_ring removeObjectAtIndex:0];
+-    memmove(_means, _means + 1, sizeof _means - sizeof *_means);    // of the last six pictures, whatever the ring holds
+-    _means[kBurst - 1u] = p->mean;
++    memmove(_means, _means + 1, sizeof _means - sizeof *_means);    // of the last pictures, whatever the ring holds
++    _means[kMost - 1u] = p->mean;
+     _now = *p; _options = options; ++_generation;
+     pthread_mutex_unlock(&_lock);
+ }
+@@ -396,7 +402,7 @@ static void pdx_noise(Params *p, const White &w, float k) {
+ static Params params_for(const PdxGpuPicture &n, const PdxGpuOut *o, BOOL p3, BOOL binned, const PdxRegion &r) {
+     Params p = config(*lens_of(n.lens), static_cast<int>(n.width), static_cast<int>(n.height), static_cast<int>(n.stride));
+     p.black = static_cast<float>(n.black);
+-    p.exposure = n.boost >= 1.f ? n.boost : 1.f;
++    p.exposure = v36Exposure(n.boost, n.recover);
+     p.full = o->full; p.p3 = p3;
+     if (!o->bt709) {p.kr = .299f; p.kb = .114f;}
+     const int half = binned ? 1 : 0;
+@@ -508,6 +514,7 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+     const int rc = finish(cb, wait, gpu);
+     return rc ? rc : *static_cast<volatile const int *>(mark.contents) == p.mark ? 0 : 5;
+ }
++#include "V36Photo.h"
+ #include "V3Photo.inc"
+ // The driver compiles a kernel again for its group size at the first dispatch (1 to 2 s each). Have that done here and not in the first photo.
+ - (BOOL)_warm:(Pipes *)ps {
+@@ -553,12 +560,19 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+     const PdxRegion r=pdx_region(n.width,n.height,1.f);
+     Params p=params_for(n,o,p3,NO,r);
+     p.count=int(frames.count);
+-    if(!validParams(p)||p.count!=int(kBurst)||!v3ValidOutput(o))return NO;
++    // v36: the merge tells noise from movement by this model, and it had been that of a clean picture at any gain.
++    if(n.modern)v36BurstNoise(p,w);
++    if(!validParams(p)||p.count<int(kBurst)||!v3ValidOutput(o))return NO;
+     const NSUInteger bytes=NSUInteger(p.stride)*p.h,pixels=NSUInteger(p.w)*p.h;
+     for(Buf b in frames)if(b.length!=bytes)return NO;
+     const bool sr=v3Zoom(n.lens,zoom);
+-    const auto plan=v3Budget(p.w,p.h,p.stride,p.count,sr,o->width,o->height);
+-    if(plan.peak>650000000ULL||!v3Need("copy",plan.copy))return NO;
++    auto plan=v3Budget(p.w,p.h,p.stride,p.count,sr,o->width,o->height);
++    // v36: the two extra pictures of a dark scene are dropped again where the process has no room for them.
++    while(frames.count>kBurst&&!v36Fits(uint64_t(footprint_mb())*1048576,plan,p.count)){
++        [frames removeObjectAtIndex:0];p.count=int(frames.count);
++        plan=v3Budget(p.w,p.h,p.stride,p.count,sr,o->width,o->height);
++    }
++    if(plan.peak>=kV3PeakMB*1048576||!v3Need("copy",plan.copy))return NO;
+     auto alloc=[&](NSUInteger size){return [_gpu newBufferWithLength:size options:MTLResourceStorageModePrivate];};
+     auto valid=[&](){
+         pthread_mutex_lock(&_lock);
+@@ -637,6 +651,7 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+             Buf roi=[_gpu newBufferWithBytes:&window length:sizeof window options:MTLResourceStorageModeShared];
+             if(!gate||!roi)return NO;
+             float mesh[884];v3Calibrate(p,n.lens,w,mesh);
++            if(n.modern){v36BurstNoise(p,w);p.hdr=3;}
+             @autoreleasepool {
+                 if(!execute(@"v3Back",@[gray,ref,offsets,gate,roi],bw,bh*p.count))return NO;
+             }
+@@ -663,9 +678,11 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+         scatter=nil;
+     }
+     p.level=0;p.hdr=1;p.src=1;
++    if(n.modern)os_log_error(gpu_log(),"v36: burst noise read=%d shot=%d (x1000) exposure=%d%%",int(p.readVar*1000),int(p.shot*1000),int(p.exposure*100));
+     if(fused){
+         White m;measure(nullptr,p,&m,static_cast<const float *>(fused.contents),{0,0});
+         w.black=64.f;w.sigmaDark=m.sigmaDark;w.sigmaMid=m.sigmaMid;
++        if(n.modern)v36Merged(w);
+     }
+     if(!valid())return NO;
+     os_log_error(gpu_log(),"isp3: burst n=%d sr=%d pieces=%d gpu=%d longest=%d ms copy=%u align=%u developedFrom=%u MiB",
+@@ -674,19 +691,28 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+     // sampleDN reads fused only for hdr=1. The unused raw slot aliases it.
+     return [self _photo:p frame:n white:w raw:&fused fused:fused!=nil sr:guide photo:ps into:o];
+ }
++- (bool)_moved:(uint32_t *)low high:(uint32_t *)high {
++    *low = UINT32_MAX; *high = 0;
++    for (NSUInteger i = kMost - std::max(kBurst,_burst); i < kMost; i++) {const uint32_t m = _means[i]; *low = std::min(*low, m); *high = std::max(*high, m);}
++    return *high > *low + *low / 8u + 4u;
++}
++- (bool)_moved {uint32_t low, high; return [self _moved:&low high:&high];}
+ - (BOOL)mergeInto:(const PdxGpuOut *)out zoom:(float)zoom {
+     pthread_mutex_lock(&_lock);
+     const uint64_t begun=now_us(),epoch=out->epoch;
++    v36Taking.store(true,std::memory_order_relaxed);        // until the six pictures are chosen
+     while (epoch==_epoch && pdx_isp_hdr(_options) && !_dead && !_held && !_bursting &&
+            (_boot.waitMerge(now_us(),out->deadline) ||
+-            (_merge && _ring.count<kBurst && now_us()-begun<400000u))) {
++            (_merge && _ring.count<std::max(kBurst,_burst) && now_us()-begun<400000u) ||
++            (_merge && _now.recover>0 && (_now.moving || [self _moved]) && now_us()-begun<900000u))) {
+         pthread_mutex_unlock(&_lock); usleep(20000); pthread_mutex_lock(&_lock);
+     }
+     if (now_us() - begun > 20000u) os_log_error(gpu_log(), "c38: waited %llu ms for the merge kernels, there=%d", (now_us() - begun) / 1000u, _merge != nil);
+-    uint32_t low = UINT32_MAX, high = 0;
+-    for (uint32_t m : _means) {low = std::min(low, m); high = std::max(high, m);}
+-    const char *why = epoch!=_epoch || out->route!=_now.lens ? "new stream" : !pdx_isp_hdr(_options) ? "off" : _dead || !_isp || !_merge ? "not compiled" : (_bursting || _held) ? "busy" : _ring.count != kBurst ? "too few pictures" :
+-                      high > low + low / 8u + 4u ? "exposure moved" : nullptr;
++    v36Taking.store(false,std::memory_order_relaxed);
++    uint32_t low = 0, high = 0;
++    const bool moved = [self _moved:&low high:&high];
++    const char *why = epoch!=_epoch || out->route!=_now.lens ? "new stream" : !pdx_isp_hdr(_options) ? "off" : _dead || !_isp || !_merge ? "not compiled" : (_bursting || _held) ? "busy" : _ring.count != std::max(kBurst,_burst) ? "too few pictures" :
++                      moved ? "exposure moved" : nullptr;
+     NSMutableArray<Buf> *frames = why ? nil : [_ring mutableCopy];
+     const PdxGpuPicture n = _now; const White w = _white; Pipes *ps = _merge;
+     const BOOL p3 = pdx_isp_mode(_options) == PDX_ISP_P3;
+diff --git a/pdxcam-user/gpu/Quad.metal b/pdxcam-user/gpu/Quad.metal
+index 47d1fe6..5cf1005 100755
+--- a/pdxcam-user/gpu/Quad.metal
++++ b/pdxcam-user/gpu/Quad.metal
+@@ -150,6 +150,9 @@ inline RGB colorRGB(RGB z,constant Params& p){
+  }
+  return q;
+ }
++// v36: green clips first and red and blue behind it, so a blown white ends a little green or cyan. Where green is at the end and the other two are
++// near it anyway, all three were white. hdr 3 only: photos of the current version.
++inline float v3level(float r,float g,float b,float full){return full*sat((min(r,b)/max(g,.001f)-.72f)*6.f);}
+ kernel void develop(device const Storage* a B(0),constant Params& p B(1),
+  device const White* wb B(2),device StoredRGB* rgb B(3),uint2 t GRID){
+  int x=t.x,y=t.y;if(x>=p.w||y>=p.h)return;
+@@ -158,6 +161,7 @@ kernel void develop(device const Storage* a B(0),constant Params& p B(1),
+  float full=sat((z.g-.86f)/.12f);
+  z.r*=wb->r*p.exposure;z.g*=wb->g*p.exposure;z.b*=wb->b*p.exposure;
+  z.r=lerpf(z.r,min(z.r,z.g),full);z.b=lerpf(z.b,min(z.b,z.g),full);
++ if(p.hdr==3){float q=v3level(z.r,z.g,z.b,full);z.r=lerpf(z.r,z.g,q);z.b=lerpf(z.b,z.g,q);}
+  rgb[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+ inline float lum709(RGB q){return .2126f*q.r+.7152f*q.g+.0722f*q.b;}
+diff --git a/pdxcam-user/gpu/Source.inc b/pdxcam-user/gpu/Source.inc
+index b232b7f..df037de 100644
+--- a/pdxcam-user/gpu/Source.inc
++++ b/pdxcam-user/gpu/Source.inc
+@@ -211,6 +211,9 @@ inline RGB colorRGB(RGB z,constant Params& p){
+  }
+  return q;
+ }
++// v36: green clips first and red and blue behind it, so a blown white ends a little green or cyan. Where green is at the end and the other two are
++// near it anyway, all three were white. hdr 3 only: photos of the current version.
++inline float v3level(float r,float g,float b,float full){return full*sat((min(r,b)/max(g,.001f)-.72f)*6.f);}
+ kernel void develop(device const Storage* a B(0),constant Params& p B(1),
+  device const White* wb B(2),device StoredRGB* rgb B(3),uint2 t GRID){
+  int x=t.x,y=t.y;if(x>=p.w||y>=p.h)return;
+@@ -219,6 +222,7 @@ kernel void develop(device const Storage* a B(0),constant Params& p B(1),
+  float full=sat((z.g-.86f)/.12f);
+  z.r*=wb->r*p.exposure;z.g*=wb->g*p.exposure;z.b*=wb->b*p.exposure;
+  z.r=lerpf(z.r,min(z.r,z.g),full);z.b=lerpf(z.b,min(z.b,z.g),full);
++ if(p.hdr==3){float q=v3level(z.r,z.g,z.b,full);z.r=lerpf(z.r,z.g,q);z.b=lerpf(z.b,z.g,q);}
+  rgb[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+ inline float lum709(RGB q){return .2126f*q.r+.7152f*q.g+.0722f*q.b;}
+@@ -673,12 +677,22 @@ inline float v3film(float x){
+     float t=x<.54f?x:1.f-.2116f/(x-.08f);
+     return t+.16f*t*(1.f-t)*(2.f*t-.55f);
+ }
+-inline half4 v3exp(float y){return v3vec(v3film(y*.45f),v3film(y),v3film(y*2.25f),0);}
++inline half4 v3expo(float y,float low){
++    low=lerpf(.45f,low,sat(y*1.5f-.1f));        // shadows see the same three frames whatever was held back
++    return v3vec(v3film(y*low),v3film(y),v3film(y*2.25f),0);
++}
++inline half4 v3exp(float y){return v3expo(y,.45f);}
++// v36, hdr 2: light the kernel held back comes back as exposure. The short virtual frame then has to reach further down, or the recovered
++// highlights all end on the flat part of the shoulder.
++inline float v3low(constant Params& p){return p.hdr==2?.45f/(1.f+.3f*max(0.f,p.exposure-1.f)):.45f;}
++// Noise of the sensor data as developed, in raw steps: 0 clean (today's daylight and lit rooms), 1 a dark room at high gain. After a merge it is the merged noise.
++// nr, in the bands only: what is left of readVar's sigma; the zoom path adds up its pictures but knows the noise of one alone.
++inline float v3iso(constant Params& p){return p.hdr==2?sat((sqrt(max(0.f,p.readVar))*p.nr*p.exposure-1.5f)/2.5f):0.f;}
+ inline float v3weight(float y,float c,float s){
+     return (.012f+c)*(.045f+s)*(.06f+1.f/(1.f+12.f*squaref(y-.48f)));
+ }
+-inline half4 v3weights(RGB q,float y,float contrast){
+-    half4 e=v3exp(y);
++inline half4 v3weightsLow(RGB q,float y,float contrast,float low){
++    half4 e=v3expo(y,low);
+     float edgeContrast=contrast;
+     contrast*=sat(1.f-contrast*6.f);
+ 
+@@ -689,6 +703,12 @@ inline half4 v3weights(RGB q,float y,float contrast){
+     float sum=a+b+c;
+     return v3vec(a/sum,b/sum,c/sum,edgeContrast);
+ }
++inline half4 v3weights(RGB q,float y,float contrast){return v3weightsLow(q,y,contrast,.45f);}
++// v36: the part of the detail that runs across the local edge; along it there is only noise. A flat place mixes both.
++inline float v3across(float m,float l,float r,float u,float d){
++    float gx=squaref(r-l)+squaref(m-.5f*(l+r)),gy=squaref(d-u)+squaref(m-.5f*(u+d)),t=(gx+1.e-7f)/(gx+gy+2.e-7f);
++    return t*(m-.5f*(l+r))+(1.f-t)*(m-.5f*(u+d));
++}
+ inline float v3Y(device const StoredRGB *a,int w,int h,int x,int y){
+     return max(0.f,lum709(loadRGB(a[edge(y,h)*w+edge(x,w)])));
+ }
+@@ -701,17 +721,25 @@ kernel void v3Seed(device const StoredRGB* a B(0),constant Params& p B(1),device
+     for(int k=v*8+u;k<100;k+=64)tile[k]=v3Y(a,p.w,p.h,x-u+k%10-1,y-v+k/10-1);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     int i=11+10*v+u;
+-    float m=tile[i],c=abs(m-.25f*(tile[i-1]+tile[i+1]+tile[i-10]+tile[i+10]));
++    float m=tile[i],l=tile[i-1],r=tile[i+1],o=tile[i-10],d=tile[i+10],c=abs(m-.25f*(l+r+o+d));
+ #else
+     float m=v3Y(a,p.w,p.h,x,y);
+-    float c=abs(m-.25f*(v3Y(a,p.w,p.h,x-1,y)+v3Y(a,p.w,p.h,x+1,y)+v3Y(a,p.w,p.h,x,y-1)+v3Y(a,p.w,p.h,x,y+1)));
++    float l=v3Y(a,p.w,p.h,x-1,y),r=v3Y(a,p.w,p.h,x+1,y),o=v3Y(a,p.w,p.h,x,y-1),d=v3Y(a,p.w,p.h,x,y+1),c=abs(m-.25f*(l+r+o+d));
+ #endif
+-    if(x<p.w&&y<p.h&&int(t.y)<p.rows)dst[y*p.w+x]=v3weights(loadRGB(a[y*p.w+x]),m,c);
++    if(x>=p.w||y>=p.h||int(t.y)>=p.rows)return;
++    half4 z=v3weightsLow(loadRGB(a[y*p.w+x]),m,c,v3low(p));
++    // The three weights add up to one: the third makes room for the signed detail.
++    if(p.hdr==2)z.z=Storage(v3across(m,l,r,o,d));
++    dst[y*p.w+x]=z;
+ }
+ inline V3Node v3leaf(RGB q,half4 w){
+     float l=max(0.f,lum709(q));
+     return {v3exp(l),v3vec(w.x,w.y,w.z,l),v3vec(q.r-l,q.b-l,0,0)};
+ }
++inline V3Node v3leafOf(RGB q,half4 w,constant Params& p){
++    float l=max(0.f,lum709(q));
++    return {v3expo(l,v3low(p)),v3vec(w.x,w.y,p.hdr==2?max(0.f,1.f-float(w.x)-float(w.y)):float(w.z),l),v3vec(q.r-l,q.b-l,0,0)};
++}
+ inline half4 v3add(half4 a,half4 b,float k){
+ #ifdef __METAL_VERSION__
+     return a+b*Storage(k);
+@@ -726,7 +754,7 @@ kernel void v3Down(device const StoredRGB* a B(0),constant Params& p B(1),device
+     V3Node n={};
+     for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+         int k=edge(2*y+j,p.h)*p.w+edge(2*x+i,p.w);
+-        V3Node z; if(p.level==0)z=v3leaf(loadRGB(a[k]),wt[k]);else z=prev[k];
++        V3Node z; if(p.level==0)z=v3leafOf(loadRGB(a[k]),wt[k],p);else z=prev[k];
+         float s=(i?.25f:.5f)*(j?.25f:.5f);
+         n.e=v3add(n.e,z.e,s);n.w=v3add(n.w,z.w,s);n.c=v3add(n.c,z.c,s);
+     }
+@@ -757,7 +785,23 @@ inline V3Node v3recon(V3Node z,V3Node b,constant Params& p){
+     k*=1.f-.88f*sat((dc-.035f-6*s)*9.f);
+     float shrink=p.level==0?.12f:.34f;
+     float denoise=shrink*smooth*delta/(1.f+squaref(delta/(2.f*s)));
+-    z.e.w=Storage(v3lap(z,b)-denoise);
++    float y=v3lap(z,b)-denoise;
++    if(p.hdr==2 && p.level>0){
++        // Shrink only noise-consistent shadow detail. Protect steps across
++        // pyramid scales and leave unity exposure unchanged.
++        // v36: every level averages four of the one below, so its noise is about half (and correctRaw took the finest already). With one threshold for all of them the coarse levels took
++        // real shading for noise and a bright thing in the dark got a glow some 40 px wide.
++        float n=max(.0001f,s/float(2<<p.level)),flat=sat((.16f-l)*10.f)/(1.f+squaref(delta/n));
++        float iso=v3iso(p),blend=flat*max(sat((p.exposure-1.f)*1.2f),iso);
++        y=lerpf(y,float(b.e.w),.94f*blend);
++        // The plain brightness calms down the same way from the top on: the last step leans on it.
++        z.w.w=Storage(lerpf(l,b.w.w,.94f*flat*max(sat((p.exposure-1.f)*1.2f),.4f*iso)));
++        // Colour is judged on its own: blotches of the size of this level go wherever colour does not change more than its noise, up to the
++        // mid tones and whatever the brightness does there. Brightness keeps the rule above.
++        float still=iso*sat((.60f-l)*3.f)*sat(1.6f-dc/(3.f*n+.0006f+.1f*l));
++        k=max(lerpf(k,1.f,blend),.97f*still);
++    }
++    z.e.w=Storage(y);
+     z.c.z=Storage(lerpf(z.c.x,b.c.z,k));
+     z.c.w=Storage(lerpf(z.c.y,b.c.w,k));
+     return z;
+@@ -769,7 +813,22 @@ kernel void v3Up(device V3Node *z B(0),constant Params& p B(1),device const V3No
+     if(p.level==4){
+         V3Node zero={};
+         a.e.w=Storage(v3lap(a,zero));a.c.z=a.c.x;a.c.w=a.c.y;
+-    }else a=v3recon(a,v3parent(parent,p.w,p.h,x,y),p);
++    }else{
++        V3Node b=v3parent(parent,p.w,p.h,x,y);
++        // Extra 16 px of support fits inside the 96-row band halo. Read
++        // only the complete parent, never neighbours of this in-place pass.
++        if(p.level==3 && p.hdr==2 && p.exposure>2.f && b.w.w<.15f){
++            int w=(p.w+1)/2,h=(p.h+1)/2;
++            float avg=0.f,den=0.f;
++            for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i){
++                V3Node v=parent[edge(y/2+j,h)*w+edge(x/2+i,w)];
++                float wt=1.f/(1.f+squaref((float(v.w.w)-b.w.w)*600.f));
++                avg+=wt*v.e.w;den+=wt;
++            }
++            b.e.w=Storage(lerpf(b.e.w,avg/max(.001f,den),sat((p.exposure-2.f)*.5f)));
++        }
++        a=v3recon(a,b,p);
++    }
+     z[k]=a;
+ }
+ inline RGB v3mixRGB(RGB a,RGB b,float t){
+@@ -788,7 +847,7 @@ inline RGB v3lookup(device const StoredRGB* lut,RGB q){
+ inline float v3cac(float u,float v,float c,float y){
+     return 1.f-.88f*sat((min(u,v)-.018f)*18.f)*sat(c*16.f)*sat((y-.11f)*5.f);
+ }
+-inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){
++inline RGB v3finishOf(V3Node z,V3Node b,float c,float across,constant Params& p){
+     V3Node a=v3recon(z,b,p);
+     float l=z.w.w,s=v3sigma(l,p),d=l-b.w.w;
+     float u=a.c.z,v=a.c.w;
+@@ -803,14 +862,41 @@ inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){
+     yy-=.48f*quiet*d*sat(1.f-abs(d)/(8.f*s))*sat(1.f-c/(8.f*s));
+     float gain=v3cac(u,v,c,l)*sat(l/(l+2*s+.004f))*(1.f-sat((l-.68f)/.34f));
+     gain*=min(2.f,yy/max(l,.001f));
++    if(p.hdr==2){
++        // v36. raw: how near this is to the end of the sensor's scale, whatever exposure put on top.
++        float raw=l/max(1.f,p.exposure),iso=v3iso(p);
++        // Fine detail across edges only, above the noise and not at hard steps, where it would draw a halo.
++        float fine=max(0.f,abs(across)-1.2f*s);fine*=sat(fine*60.f)*sat(1.f-abs(across)*18.f);
++        yy+=(across<0.f?-1.f:1.f)*min(.018f,.34f*fine)*(1.f-.75f*skin)*(1.f-iso)*sat((l-.02f)*12.f)*sat((.95f-raw)*5.f);
++        // Only quiet shadows at elevated exposure or noise: retain high-frequency edges.
++        float den=max(sat((p.exposure-1.f)*.75f),iso)*quiet*sat(1.f-c/(4.f*s));
++        // Towards what the same curve makes of the calmer brightness one level up. That level's own result carries the glow of whatever is bright nearby.
++        V3Node calm=b;calm.e=v3expo(b.w.w,v3low(p));
++        yy=lerpf(yy,v3lap(calm,zero),.82f*den);
++        // The end of the scale becomes white instead of the grey the fusion leaves it at: .26 short of .92 with nothing held back, less with.
++        float white=sat((raw-.5f)/.47f);white*=white*(3.f-2.f*white);
++        yy+=.26f*white/(max(1.f,p.exposure)*sqrt(max(1.f,p.exposure)));
++        // Where a channel has clipped its ratio to the others is lost: what is nearly neutral there becomes neutral, along the way and not at once.
++        // A strong colour is one the sensor still saw: it only gives way to the shoulder. No extra colour for skin: beige walls got it too.
++        float vivid=max(abs(u),max(abs(v),abs(.2126f*u+.0722f*v)/.7152f))/max(l,.05f);
++        float gone=sat((raw-.62f)/.30f);gone*=gone*(3.f-2.f*gone);
++        float shoulder=max(0.f,raw-.58f);
++        gain=v3cac(u,v,c,l)*sat(l/(l+2*s+.004f))*(1.f-gone*sat(1.5f-5.f*vivid))*
++             min(2.f,yy/max(l,.001f))/(1.f+2.8f*shoulder*shoulder);
++        float green=-(.2126f*u+.0722f*v)/.7152f;
++        float head=max(.001f,max(green,max(u,v)));
++        float foot=max(.001f,-min(green,min(u,v)));
++        gain=max(0.f,min(gain,min((1.f-yy)/head,yy/foot)));
++    }
+     u*=gain;v*=gain;
+     return {oetf(yy+u),oetf(yy-(.2126f*u+.0722f*v)/.7152f),oetf(yy+v)};
+ }
++inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){return v3finishOf(z,b,c,0.f,p);}
+ kernel void v3Finish(device StoredRGB* a B(0),constant Params& p B(1),device const half4* wt B(2),
+  device const V3Node *parent B(3),device const StoredRGB* lut B(4),uint2 t GRID){
+     int x=t.x,y=t.y+p.top,k=y*p.w+x;
+     if(x>=p.w||y>=p.h||int(t.y)>=p.rows)return;
+-    RGB q=v3finish(v3leaf(loadRGB(a[k]),wt[k]),v3parent(parent,p.w,p.h,x,y),wt[k].w,p);
++    RGB q=v3finishOf(v3leafOf(loadRGB(a[k]),wt[k],p),v3parent(parent,p.w,p.h,x,y),wt[k].w,wt[k].z,p);
+     a[k]=storeRGB(v3lookup(lut,q));
+ }
+ inline float v3coord(device const float *mesh,float x,float y){
+@@ -919,6 +1005,7 @@ kernel void v3SR(device const uchar* a B(0),constant Params& p B(1),device const
+     float bb=max(0.f,blue/max(bwgt,.001f)-64.f)*v3shade(grid,p,x,y,3)/959.f;
+     float clip=sat((gg-.86f)/.12f);
+     rr=lerpf(rr*wb->r,min(gg,rr*wb->r),clip);bb=lerpf(bb*wb->b,min(gg,bb*wb->b),clip);
++    if(p.hdr==3){float q=v3level(rr,gg,bb,clip);rr=lerpf(rr,gg,q);bb=lerpf(bb,gg,q);}
+     RGB z={rr*p.exposure,gg*p.exposure,bb*p.exposure};
+     out[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+@@ -1023,6 +1110,7 @@ kernel void v3RGB(device const Storage* a B(0),constant Params& p B(1),
+  float full=sat((z.g-.86f)/.12f);
+  z.r*=wb->r*p.exposure;z.g*=wb->g*p.exposure;z.b*=wb->b*p.exposure;
+  z.r=lerpf(z.r,min(z.r,z.g),full);z.b=lerpf(z.b,min(z.b,z.g),full);
++ if(p.hdr==3){float q=v3level(z.r,z.g,z.b,full);z.r=lerpf(z.r,z.g,q);z.b=lerpf(z.b,z.g,q);}
+  rgb[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+ kernel void v3Pack(device const StoredRGB* a B(0),constant Params& p B(1),device uint* yy B(2),device uint* uv B(3),uint2 t GRID){
+diff --git a/pdxcam-user/gpu/V3.metal b/pdxcam-user/gpu/V3.metal
+index 6eb41c6..c1417c4 100755
+--- a/pdxcam-user/gpu/V3.metal
++++ b/pdxcam-user/gpu/V3.metal
+@@ -15,12 +15,22 @@ inline float v3film(float x){
+     float t=x<.54f?x:1.f-.2116f/(x-.08f);
+     return t+.16f*t*(1.f-t)*(2.f*t-.55f);
+ }
+-inline half4 v3exp(float y){return v3vec(v3film(y*.45f),v3film(y),v3film(y*2.25f),0);}
++inline half4 v3expo(float y,float low){
++    low=lerpf(.45f,low,sat(y*1.5f-.1f));        // shadows see the same three frames whatever was held back
++    return v3vec(v3film(y*low),v3film(y),v3film(y*2.25f),0);
++}
++inline half4 v3exp(float y){return v3expo(y,.45f);}
++// v36, hdr 2: light the kernel held back comes back as exposure. The short virtual frame then has to reach further down, or the recovered
++// highlights all end on the flat part of the shoulder.
++inline float v3low(constant Params& p){return p.hdr==2?.45f/(1.f+.3f*max(0.f,p.exposure-1.f)):.45f;}
++// Noise of the sensor data as developed, in raw steps: 0 clean (today's daylight and lit rooms), 1 a dark room at high gain. After a merge it is the merged noise.
++// nr, in the bands only: what is left of readVar's sigma; the zoom path adds up its pictures but knows the noise of one alone.
++inline float v3iso(constant Params& p){return p.hdr==2?sat((sqrt(max(0.f,p.readVar))*p.nr*p.exposure-1.5f)/2.5f):0.f;}
+ inline float v3weight(float y,float c,float s){
+     return (.012f+c)*(.045f+s)*(.06f+1.f/(1.f+12.f*squaref(y-.48f)));
+ }
+-inline half4 v3weights(RGB q,float y,float contrast){
+-    half4 e=v3exp(y);
++inline half4 v3weightsLow(RGB q,float y,float contrast,float low){
++    half4 e=v3expo(y,low);
+     float edgeContrast=contrast;
+     contrast*=sat(1.f-contrast*6.f);
+ 
+@@ -31,6 +41,12 @@ inline half4 v3weights(RGB q,float y,float contrast){
+     float sum=a+b+c;
+     return v3vec(a/sum,b/sum,c/sum,edgeContrast);
+ }
++inline half4 v3weights(RGB q,float y,float contrast){return v3weightsLow(q,y,contrast,.45f);}
++// v36: the part of the detail that runs across the local edge; along it there is only noise. A flat place mixes both.
++inline float v3across(float m,float l,float r,float u,float d){
++    float gx=squaref(r-l)+squaref(m-.5f*(l+r)),gy=squaref(d-u)+squaref(m-.5f*(u+d)),t=(gx+1.e-7f)/(gx+gy+2.e-7f);
++    return t*(m-.5f*(l+r))+(1.f-t)*(m-.5f*(u+d));
++}
+ inline float v3Y(device const StoredRGB *a,int w,int h,int x,int y){
+     return max(0.f,lum709(loadRGB(a[edge(y,h)*w+edge(x,w)])));
+ }
+@@ -43,17 +59,25 @@ kernel void v3Seed(device const StoredRGB* a B(0),constant Params& p B(1),device
+     for(int k=v*8+u;k<100;k+=64)tile[k]=v3Y(a,p.w,p.h,x-u+k%10-1,y-v+k/10-1);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     int i=11+10*v+u;
+-    float m=tile[i],c=abs(m-.25f*(tile[i-1]+tile[i+1]+tile[i-10]+tile[i+10]));
++    float m=tile[i],l=tile[i-1],r=tile[i+1],o=tile[i-10],d=tile[i+10],c=abs(m-.25f*(l+r+o+d));
+ #else
+     float m=v3Y(a,p.w,p.h,x,y);
+-    float c=abs(m-.25f*(v3Y(a,p.w,p.h,x-1,y)+v3Y(a,p.w,p.h,x+1,y)+v3Y(a,p.w,p.h,x,y-1)+v3Y(a,p.w,p.h,x,y+1)));
++    float l=v3Y(a,p.w,p.h,x-1,y),r=v3Y(a,p.w,p.h,x+1,y),o=v3Y(a,p.w,p.h,x,y-1),d=v3Y(a,p.w,p.h,x,y+1),c=abs(m-.25f*(l+r+o+d));
+ #endif
+-    if(x<p.w&&y<p.h&&int(t.y)<p.rows)dst[y*p.w+x]=v3weights(loadRGB(a[y*p.w+x]),m,c);
++    if(x>=p.w||y>=p.h||int(t.y)>=p.rows)return;
++    half4 z=v3weightsLow(loadRGB(a[y*p.w+x]),m,c,v3low(p));
++    // The three weights add up to one: the third makes room for the signed detail.
++    if(p.hdr==2)z.z=Storage(v3across(m,l,r,o,d));
++    dst[y*p.w+x]=z;
+ }
+ inline V3Node v3leaf(RGB q,half4 w){
+     float l=max(0.f,lum709(q));
+     return {v3exp(l),v3vec(w.x,w.y,w.z,l),v3vec(q.r-l,q.b-l,0,0)};
+ }
++inline V3Node v3leafOf(RGB q,half4 w,constant Params& p){
++    float l=max(0.f,lum709(q));
++    return {v3expo(l,v3low(p)),v3vec(w.x,w.y,p.hdr==2?max(0.f,1.f-float(w.x)-float(w.y)):float(w.z),l),v3vec(q.r-l,q.b-l,0,0)};
++}
+ inline half4 v3add(half4 a,half4 b,float k){
+ #ifdef __METAL_VERSION__
+     return a+b*Storage(k);
+@@ -68,7 +92,7 @@ kernel void v3Down(device const StoredRGB* a B(0),constant Params& p B(1),device
+     V3Node n={};
+     for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+         int k=edge(2*y+j,p.h)*p.w+edge(2*x+i,p.w);
+-        V3Node z; if(p.level==0)z=v3leaf(loadRGB(a[k]),wt[k]);else z=prev[k];
++        V3Node z; if(p.level==0)z=v3leafOf(loadRGB(a[k]),wt[k],p);else z=prev[k];
+         float s=(i?.25f:.5f)*(j?.25f:.5f);
+         n.e=v3add(n.e,z.e,s);n.w=v3add(n.w,z.w,s);n.c=v3add(n.c,z.c,s);
+     }
+@@ -99,7 +123,23 @@ inline V3Node v3recon(V3Node z,V3Node b,constant Params& p){
+     k*=1.f-.88f*sat((dc-.035f-6*s)*9.f);
+     float shrink=p.level==0?.12f:.34f;
+     float denoise=shrink*smooth*delta/(1.f+squaref(delta/(2.f*s)));
+-    z.e.w=Storage(v3lap(z,b)-denoise);
++    float y=v3lap(z,b)-denoise;
++    if(p.hdr==2 && p.level>0){
++        // Shrink only noise-consistent shadow detail. Protect steps across
++        // pyramid scales and leave unity exposure unchanged.
++        // v36: every level averages four of the one below, so its noise is about half (and correctRaw took the finest already). With one threshold for all of them the coarse levels took
++        // real shading for noise and a bright thing in the dark got a glow some 40 px wide.
++        float n=max(.0001f,s/float(2<<p.level)),flat=sat((.16f-l)*10.f)/(1.f+squaref(delta/n));
++        float iso=v3iso(p),blend=flat*max(sat((p.exposure-1.f)*1.2f),iso);
++        y=lerpf(y,float(b.e.w),.94f*blend);
++        // The plain brightness calms down the same way from the top on: the last step leans on it.
++        z.w.w=Storage(lerpf(l,b.w.w,.94f*flat*max(sat((p.exposure-1.f)*1.2f),.4f*iso)));
++        // Colour is judged on its own: blotches of the size of this level go wherever colour does not change more than its noise, up to the
++        // mid tones and whatever the brightness does there. Brightness keeps the rule above.
++        float still=iso*sat((.60f-l)*3.f)*sat(1.6f-dc/(3.f*n+.0006f+.1f*l));
++        k=max(lerpf(k,1.f,blend),.97f*still);
++    }
++    z.e.w=Storage(y);
+     z.c.z=Storage(lerpf(z.c.x,b.c.z,k));
+     z.c.w=Storage(lerpf(z.c.y,b.c.w,k));
+     return z;
+@@ -111,7 +151,22 @@ kernel void v3Up(device V3Node *z B(0),constant Params& p B(1),device const V3No
+     if(p.level==4){
+         V3Node zero={};
+         a.e.w=Storage(v3lap(a,zero));a.c.z=a.c.x;a.c.w=a.c.y;
+-    }else a=v3recon(a,v3parent(parent,p.w,p.h,x,y),p);
++    }else{
++        V3Node b=v3parent(parent,p.w,p.h,x,y);
++        // Extra 16 px of support fits inside the 96-row band halo. Read
++        // only the complete parent, never neighbours of this in-place pass.
++        if(p.level==3 && p.hdr==2 && p.exposure>2.f && b.w.w<.15f){
++            int w=(p.w+1)/2,h=(p.h+1)/2;
++            float avg=0.f,den=0.f;
++            for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i){
++                V3Node v=parent[edge(y/2+j,h)*w+edge(x/2+i,w)];
++                float wt=1.f/(1.f+squaref((float(v.w.w)-b.w.w)*600.f));
++                avg+=wt*v.e.w;den+=wt;
++            }
++            b.e.w=Storage(lerpf(b.e.w,avg/max(.001f,den),sat((p.exposure-2.f)*.5f)));
++        }
++        a=v3recon(a,b,p);
++    }
+     z[k]=a;
+ }
+ inline RGB v3mixRGB(RGB a,RGB b,float t){
+@@ -130,7 +185,7 @@ inline RGB v3lookup(device const StoredRGB* lut,RGB q){
+ inline float v3cac(float u,float v,float c,float y){
+     return 1.f-.88f*sat((min(u,v)-.018f)*18.f)*sat(c*16.f)*sat((y-.11f)*5.f);
+ }
+-inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){
++inline RGB v3finishOf(V3Node z,V3Node b,float c,float across,constant Params& p){
+     V3Node a=v3recon(z,b,p);
+     float l=z.w.w,s=v3sigma(l,p),d=l-b.w.w;
+     float u=a.c.z,v=a.c.w;
+@@ -145,14 +200,41 @@ inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){
+     yy-=.48f*quiet*d*sat(1.f-abs(d)/(8.f*s))*sat(1.f-c/(8.f*s));
+     float gain=v3cac(u,v,c,l)*sat(l/(l+2*s+.004f))*(1.f-sat((l-.68f)/.34f));
+     gain*=min(2.f,yy/max(l,.001f));
++    if(p.hdr==2){
++        // v36. raw: how near this is to the end of the sensor's scale, whatever exposure put on top.
++        float raw=l/max(1.f,p.exposure),iso=v3iso(p);
++        // Fine detail across edges only, above the noise and not at hard steps, where it would draw a halo.
++        float fine=max(0.f,abs(across)-1.2f*s);fine*=sat(fine*60.f)*sat(1.f-abs(across)*18.f);
++        yy+=(across<0.f?-1.f:1.f)*min(.018f,.34f*fine)*(1.f-.75f*skin)*(1.f-iso)*sat((l-.02f)*12.f)*sat((.95f-raw)*5.f);
++        // Only quiet shadows at elevated exposure or noise: retain high-frequency edges.
++        float den=max(sat((p.exposure-1.f)*.75f),iso)*quiet*sat(1.f-c/(4.f*s));
++        // Towards what the same curve makes of the calmer brightness one level up. That level's own result carries the glow of whatever is bright nearby.
++        V3Node calm=b;calm.e=v3expo(b.w.w,v3low(p));
++        yy=lerpf(yy,v3lap(calm,zero),.82f*den);
++        // The end of the scale becomes white instead of the grey the fusion leaves it at: .26 short of .92 with nothing held back, less with.
++        float white=sat((raw-.5f)/.47f);white*=white*(3.f-2.f*white);
++        yy+=.26f*white/(max(1.f,p.exposure)*sqrt(max(1.f,p.exposure)));
++        // Where a channel has clipped its ratio to the others is lost: what is nearly neutral there becomes neutral, along the way and not at once.
++        // A strong colour is one the sensor still saw: it only gives way to the shoulder. No extra colour for skin: beige walls got it too.
++        float vivid=max(abs(u),max(abs(v),abs(.2126f*u+.0722f*v)/.7152f))/max(l,.05f);
++        float gone=sat((raw-.62f)/.30f);gone*=gone*(3.f-2.f*gone);
++        float shoulder=max(0.f,raw-.58f);
++        gain=v3cac(u,v,c,l)*sat(l/(l+2*s+.004f))*(1.f-gone*sat(1.5f-5.f*vivid))*
++             min(2.f,yy/max(l,.001f))/(1.f+2.8f*shoulder*shoulder);
++        float green=-(.2126f*u+.0722f*v)/.7152f;
++        float head=max(.001f,max(green,max(u,v)));
++        float foot=max(.001f,-min(green,min(u,v)));
++        gain=max(0.f,min(gain,min((1.f-yy)/head,yy/foot)));
++    }
+     u*=gain;v*=gain;
+     return {oetf(yy+u),oetf(yy-(.2126f*u+.0722f*v)/.7152f),oetf(yy+v)};
+ }
++inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){return v3finishOf(z,b,c,0.f,p);}
+ kernel void v3Finish(device StoredRGB* a B(0),constant Params& p B(1),device const half4* wt B(2),
+  device const V3Node *parent B(3),device const StoredRGB* lut B(4),uint2 t GRID){
+     int x=t.x,y=t.y+p.top,k=y*p.w+x;
+     if(x>=p.w||y>=p.h||int(t.y)>=p.rows)return;
+-    RGB q=v3finish(v3leaf(loadRGB(a[k]),wt[k]),v3parent(parent,p.w,p.h,x,y),wt[k].w,p);
++    RGB q=v3finishOf(v3leafOf(loadRGB(a[k]),wt[k],p),v3parent(parent,p.w,p.h,x,y),wt[k].w,wt[k].z,p);
+     a[k]=storeRGB(v3lookup(lut,q));
+ }
+ inline float v3coord(device const float *mesh,float x,float y){
+@@ -261,6 +343,7 @@ kernel void v3SR(device const uchar* a B(0),constant Params& p B(1),device const
+     float bb=max(0.f,blue/max(bwgt,.001f)-64.f)*v3shade(grid,p,x,y,3)/959.f;
+     float clip=sat((gg-.86f)/.12f);
+     rr=lerpf(rr*wb->r,min(gg,rr*wb->r),clip);bb=lerpf(bb*wb->b,min(gg,bb*wb->b),clip);
++    if(p.hdr==3){float q=v3level(rr,gg,bb,clip);rr=lerpf(rr,gg,q);bb=lerpf(bb,gg,q);}
+     RGB z={rr*p.exposure,gg*p.exposure,bb*p.exposure};
+     out[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+diff --git a/pdxcam-user/gpu/V36Night.h b/pdxcam-user/gpu/V36Night.h
+new file mode 100644
+index 0000000..37d4575
+--- /dev/null
++++ b/pdxcam-user/gpu/V36Night.h
+@@ -0,0 +1,30 @@
++#pragma once
++// v36: how many pictures a photo takes, and what a night mode would ask of the sensor. Plain C++, the tests run the same lines.
++#include <algorithm>
++#include <cstdint>
++enum : unsigned {kV36Few=6,kV36Most=8};
++// Noise of one frame in the dark parts, in raw steps (about 6 at gain 16, 9 at 32). Up to there six pictures are enough: two more
++// cost about 0.9 s of GPU time.
++// The gap between the two limits keeps the ring from changing its size back and forth.
++inline unsigned v36Frames(unsigned now,float sigmaDark){
++    return sigmaDark>=(now==kV36Most?6.8f:8.f)?kV36Most:kV36Few;
++}
++// Plan for a night mode. Only `frames` at a shutter of 30 ms or less is in use: the kernel (C49) holds the shutter within one frame of 33 ms so that the
++// preview keeps 30 fps, anything longer needs a longer frame from the sensor first (slow != 0).
++struct V36Night {unsigned frames,shutterUs;float gain;unsigned slow,totalMs;};
++// need: exposure the meter asks for, as gain at 30 ms. speed: movement in the picture, px per second of the raw frame. mains: 10000 or 8333 us.
++inline V36Night v36Night(float need,float speed,unsigned mains,bool slowShutter){
++    constexpr unsigned base=30000;constexpr float most=32.f;
++    V36Night p={need>24.f?kV36Most:kV36Few,base/mains*mains,0,0,0};
++    if(slowShutter&&need>8.f){
++        // No more than 2 px of blur, whole periods of the mains, no more than 1.0 s for all of the pictures.
++        const float blur=speed>1.f?2.e6f/speed:1.e6f;
++        const unsigned limit=unsigned(std::min(blur,120000.f));
++        const float want=base*need/8.f;                  // gain 8 is where read noise stops mattering
++        const unsigned t=unsigned(std::min(float(limit),want))/mains*mains;
++        if(t>p.shutterUs){p.shutterUs=t;p.slow=1;p.frames=std::clamp(1000000u/t,unsigned(kV36Few),unsigned(kV36Most));}
++    }
++    p.gain=std::clamp(need*base/float(p.shutterUs),1.f,most);
++    p.totalMs=p.frames*std::max(p.shutterUs,33333u)/1000u;
++    return p;
++}
+diff --git a/pdxcam-user/gpu/V36Photo.h b/pdxcam-user/gpu/V36Photo.h
+new file mode 100644
+index 0000000..f1a3c55
+--- /dev/null
++++ b/pdxcam-user/gpu/V36Photo.h
+@@ -0,0 +1,23 @@
++#pragma once
++// v36: host side of the photo path, plain C++ so the tests run the same lines.
++#include "Shared.h"
++#include "V3Budget.h"
++#include "V3Limits.h"
++#include "V36Night.h"
++#include <algorithm>
++// Noise of one frame of the burst from what measure() saw: sigmaDark where the signal averages about 20 steps, sigmaMid about 110. sigmaMid also
++// holds the texture of the scene, so the shot part may not claim more than the dark areas allow (all of sigmaDark^2 at 16 steps).
++inline void v36BurstNoise(Params &p,const White &w){
++    if(!(w.sigmaDark>0))return;
++    const float dark=w.sigmaDark*w.sigmaDark,mid=w.sigmaMid*w.sigmaMid;
++    p.shot=std::clamp(std::min((mid-dark)/90.f,dark/16.f),.02f,4.f);
++    p.readVar=std::max(.3f,dark-16.f*p.shot*.75f);
++}
++// The same after the merge: where the mid tones of a scene are all cloth or leaves, measure() reads their texture as noise and the photo loses it.
++// If all of sigmaDark^2 at 16 steps were shot noise, 110 steps would show 2.6 times the sigma; no sensor has more.
++inline void v36Merged(White &w){w.sigmaMid=std::min(w.sigmaMid,2.6f*w.sigmaDark);}
++// Highest point ahead of a burst of this size, from what the process holds now: all raw pictures plus their copy, then without them the alignment.
++inline bool v36Fits(uint64_t now,const V3Budget &b,int frames){
++    const uint64_t limit=(kV3PeakMB-6)*1048576,freed=uint64_t(frames-1)*b.rawPage,left=now>freed?now-freed:0;
++    return now+b.copy<limit&&left+std::max(b.alignment,b.merge)<limit;
++}
+diff --git a/pdxcam-user/gpu/V3Limits.h b/pdxcam-user/gpu/V3Limits.h
+index 134189a..859d49f 100755
+--- a/pdxcam-user/gpu/V3Limits.h
++++ b/pdxcam-user/gpu/V3Limits.h
+@@ -10,24 +10,28 @@ inline V3Window v3Window(int w,int h,float factor){
+     // Round outward to a Bayer cell, plus 32 px for flow, guide and pyramid context.
+     return {std::max(0,(int((w-w/z)*.5f)-32)&~1),std::max(0,(int((h-h/z)*.5f)-32)&~1)};
+ }
++constexpr uint64_t kV3PeakMB=550;       // v36: nothing is allocated that would take the process there
+ struct V3Strip {
+     int rows,cap;
+     int take(int remain)const{return std::min(remain,rows);}
+     bool advance(int used,double ms){
+         if(!std::isfinite(ms)||ms<0||ms>450)return false;
++        // v36: the short rest at the end of a pass says little; the pace is kept for the next pass unless even the rest was slow.
++        if(used<rows&&ms<=PDX_STRIP_MS)return true;
+         rows=std::min(cap,pdx_strip_next(used,ms));
+         return true;
+     }
+ };
+ inline V3Strip v3Limit(bool sr,bool search,bool block,bool sharp){
+-    if(sr)return {8,32};
+-    if(search)return {8,64};
+-    if(block)return {PDX_STRIP_FIRST_TEAM,64};
+-    if(sharp)return {8,16};
+-    return {PDX_STRIP_FIRST_TEAM,128};
++    // v36: the time a strip took decides, not the cap: with 128 rows most strips were over in 3 to 8 ms and cost a round trip of 1 to 2 ms each.
++    if(sr)return {8,128};
++    if(search)return {8,512};
++    if(block)return {PDX_STRIP_FIRST_TEAM,192};
++    if(sharp)return {8,64};
++    return {PDX_STRIP_FIRST_TEAM,2048};
+ }
+ inline bool v3CanReserve(uint64_t measured,uint64_t next){
+-    constexpr uint64_t usable=650000000ULL-20000000ULL;
++    constexpr uint64_t usable=(kV3PeakMB-6)*1048576;
+     return measured>0 && measured<=usable && next<=usable-measured;
+ }
+ // All transitions under the GPU owner's lock. Only the serial compiler publishes a stage.
+diff --git a/pdxcam-user/gpu/V3Photo.inc b/pdxcam-user/gpu/V3Photo.inc
+index 994662a..d46d074 100755
+--- a/pdxcam-user/gpu/V3Photo.inc
++++ b/pdxcam-user/gpu/V3Photo.inc
+@@ -1,10 +1,12 @@
+ // One stamped command buffer per stripe. The wall deadline also covers queue contention.
+ // Code 6 declines an over-budget shot without marking a healthy device as broken.
+ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSArray<Buf> *buffers,
+-                 int width,int height,Buf mark,int &serial,double &gpu,double &longest,uint64_t deadline){
++                 int width,int height,Buf mark,int &serial,double &gpu,double &longest,uint64_t deadline,V3Strip *pace=nullptr){
+     const BOOL team=[name isEqualToString:@"mergeCooperative"];
+-    auto limit=v3Limit([name isEqualToString:@"v3SR"],
++    V3Strip fresh=v3Limit([name isEqualToString:@"v3SR"],
+         [name isEqualToString:@"align8"]||[name isEqualToString:@"v3Back"],team,[name isEqualToString:@"sharpness"]);
++    if(pace&&!pace->cap)*pace=fresh;
++    V3Strip &limit=pace?*pace:fresh;           // the next band starts at the pace this one found
+     for(p.top=0;p.top<height;p.top+=p.rows) @autoreleasepool {
+         if(now_us()>=deadline)return 6;
+         p.rows=limit.take(height-p.top);
+@@ -31,7 +33,7 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+     const uint64_t start=now_us();
+     const NSUInteger pixels=NSUInteger(p.w)*p.h;
+     const auto photoPlan=v3Budget(p.w,p.h,p.stride,1,false,o->width,o->height,int(kSlots));
+-    if(photoPlan.peak>650000000ULL||(!sr&&!v3Need("raw stage",v3Page(6*pixels)+v3Page(2*pixels))))return NO;
++    if(photoPlan.peak>=kV3PeakMB*1048576||(!sr&&!v3Need("raw stage",v3Page(6*pixels)+v3Page(2*pixels))))return NO;
+     float mesh[884];
+     v3Calibrate(p,n.lens,w,mesh);
+     auto alloc=[&](NSUInteger size){return [_gpu newBufferWithLength:size options:MTLResourceStorageModePrivate];};
+@@ -43,9 +45,9 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+     *static_cast<int *>(mark.contents)=0;
+     double gpu=0,longest=0;
+     NSMutableDictionary<NSString *,NSNumber *> *times=[NSMutableDictionary new];
+-    auto execute=[&](NSString *name,Params q,NSArray<Buf> *buffers,int width,int height){
++    auto execute=[&](NSString *name,Params q,NSArray<Buf> *buffers,int width,int height,V3Strip *pace=nullptr){
+         const double before=gpu;
+-        int rc=v3Run(_slow,ps,name,q,buffers,width,height,mark,serial,gpu,longest,start+1000*kMergeLimit);
++        int rc=v3Run(_slow,ps,name,q,buffers,width,height,mark,serial,gpu,longest,start+1000*kMergeLimit,pace);
+         high=std::max(high,footprint_mb());
+         times[name]=@(times[name].doubleValue+gpu-before);
+         if(rc==6)os_log_error(gpu_log(),"isp3: photo deadline at %{public}@",name);
+@@ -57,7 +59,8 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+         const Buf raw=*source;
+         if(!m||!grid||!white||!raw)return NO;
+         if(!execute(@"v3Raw",p,@[raw,white,grid,fused?raw:grid,m],p.w,p.h))return NO;
+-        if(!execute(@"v3RGB",p,@[m,white,rgb],p.w,p.h))return NO;
++        Params q=p;if(n.modern)q.hdr=3;
++        if(!execute(@"v3RGB",q,@[m,white,rgb],p.w,p.h))return NO;
+     }
+     *source=nil;        // c39: 48 MB of fused planes are not needed past this point
+     const unsigned style=v3Style.load(std::memory_order_relaxed);
+@@ -83,6 +86,7 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+         if(rc)[self _fail:"v3 band copy" code:rc];
+         return rc==0;
+     };
++    V3Strip pace[10]={};                        // Seed, Down 0-3, Up 1-4, Finish
+     for(int y=0,k=0;y<p.h;y+=kV3Core,++k) @autoreleasepool {
+         const V3Band b=v3Band(p.h,y);
+         Buf above=strip[k&1],next=strip[~k&1],whole=rgb,band=part;
+@@ -92,17 +96,18 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+             if(b.y+b.core<b.top+b.rows)rows(whole,b.y+b.core-kV3Pad,next,0,kV3Pad,e);
+         }))return NO;
+         Params level[5]={p};level[0].h=b.rows;level[0].level=0;
+-        if(!execute(@"v3Seed",level[0],@[part,weights],p.w,b.rows))return NO;
++        if(n.modern){level[0].hdr=2;level[0].nr=sr?.5f:1.f;} // bands only, never used in RAW or video; 3: v3RGB and v3SR
++        if(!execute(@"v3Seed",level[0],@[part,weights],p.w,b.rows,pace))return NO;
+         for(int i=0;i<4;i++){
+             Params q=level[i];q.level=i;
+             level[i+1]=q;level[i+1].w=(q.w+1)/2;level[i+1].h=(q.h+1)/2;
+-            if(!execute(@"v3Down",q,@[part,weights,nodes[i]?:part,nodes[i+1]],level[i+1].w,level[i+1].h))return NO;
++            if(!execute(@"v3Down",q,@[part,weights,nodes[i]?:part,nodes[i+1]],level[i+1].w,level[i+1].h,pace+1+i))return NO;
+         }
+         for(int i=4;i>=1;--i){
+             Params q=level[i];q.level=i;
+-            if(!execute(@"v3Up",q,@[nodes[i],i==4?nodes[i]:nodes[i+1]],q.w,q.h))return NO;
++            if(!execute(@"v3Up",q,@[nodes[i],i==4?nodes[i]:nodes[i+1]],q.w,q.h,pace+4+i))return NO;
+         }
+-        if(!execute(@"v3Finish",level[0],@[part,weights,nodes[1],lut],p.w,b.rows))return NO;
++        if(!execute(@"v3Finish",level[0],@[part,weights,nodes[1],lut],p.w,b.rows,pace+9))return NO;
+         if(!blit(whole,^(id<MTLBlitCommandEncoder> e){rows(band,b.skip,whole,b.y,b.core,e);}))return NO;
+     }
+     }

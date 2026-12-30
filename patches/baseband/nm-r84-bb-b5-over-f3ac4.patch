@@ -1,0 +1,885 @@
+--- a/drivers/modem/AdspProbe.cpp
++++ b/drivers/modem/AdspProbe.cpp
+@@ -2276,7 +2276,7 @@
+         return depthRead(args[5]?args+6:"",out,size);
+     if(!strcmp(args,"loss") || !strncmp(args,"loss ",5))
+         return lossRead(args[4]?args+5:"",out,size);
+-    bool readOnly=!strcmp(args,"bb stat") || !strcmp(args,"bb trace") || !strcmp(args,"bb diag") || !strcmp(args,"bb usage125") || !strcmp(args,"bb auto93") || !strcmp(args,"bb naspool") || !strcmp(args,"bb wms128") || !strcmp(args,"bb imss128") || !strcmp(args,"bb ims129") || !strcmp(args,"bb voice130") || !strcmp(args,"bb dsds132") || !strcmp(args,"bb dsds") || !strcmp(args,"bb lpa133") || !strcmp(args,"bb lpa") || !strcmp(args,"bb s2diag134") || !strcmp(args,"bb s2roam") || !strcmp(args,"bb s2svc135") || !strcmp(args,"bb s2svc") || !strcmp(args,"bb fast5g136") || !strcmp(args,"bb fast5g") || !strcmp(args,"bb s2stab136b") || !strcmp(args,"bb s2stab") || !strcmp(args,"bb pdp110") || !strcmp(args,"bb c76") || !strncmp(args,"bb c76 ",7) || !strncmp(args,"bb events ",10) || !strcmp(args,"esim stat") || !*args || !strcmp(args,"qr") || !strcmp(args,"data stat") ||
++    bool readOnly=!strcmp(args,"bb stat") || !strcmp(args,"bb trace") || !strcmp(args,"bb diag") || !strcmp(args,"bb usage125") || !strcmp(args,"bb auto93") || !strcmp(args,"bb naspool") || !strcmp(args,"bb wms128") || !strcmp(args,"bb imss128") || !strcmp(args,"bb ims129") || !strcmp(args,"bb voice130") || !strcmp(args,"bb dsds132") || !strcmp(args,"bb dsds") || !strcmp(args,"bb lpa133") || !strcmp(args,"bb lpa") || !strcmp(args,"bb s2diag134") || !strcmp(args,"bb s2roam") || !strcmp(args,"bb s2svc135") || !strcmp(args,"bb s2svc") || !strcmp(args,"bb fast5g136") || !strcmp(args,"bb fast5g") || !strcmp(args,"bb s2stab136b") || !strcmp(args,"bb s2stab") || !strcmp(args,"bb fix84") || !strcmp(args,"bb feat85") || !strncmp(args,"bb feat85 ",10) || !strcmp(args,"bb deny85") || !strcmp(args,"bb voice86") || !strncmp(args,"bb voice86 ",11) || !strncmp(args,"bb fix84 ",9) || !strcmp(args,"bb rst84") || !strncmp(args,"bb rst84 ",9) || !strcmp(args,"bb pdp110") || !strcmp(args,"bb c76") || !strncmp(args,"bb c76 ",7) || !strncmp(args,"bb events ",10) || !strcmp(args,"esim stat") || !*args || !strcmp(args,"qr") || !strcmp(args,"data stat") ||
+         !strcmp(args,"data net stat") || !strcmp(args,"data net test udp") ||
+         !strcmp(args,"data net test tcp");
+     if(!readOnly && nload(cellActive)) return snprintf(out,size,"MODEM busy: auto draining\n");
+--- a/drivers/modem/PdxBaseband.inc
++++ b/drivers/modem/PdxBaseband.inc
+@@ -19,7 +19,7 @@
+ extern "C" void psignal(proc_t,int);
+ extern "C" int pdx_cc_pid71;
+ static unsigned ccSys86,ccIO86,otherOne86,otherZero86;
+-static unsigned ccHealB13,ccHealMsB13;
++static unsigned ccHealB13,ccHealMsB13,ccHeal84[4]; // b1: [0]=skipName [1]=busy-defer [2]=deadline ms [3]=fix84 mode
+ extern "C" boolean_t task_get_platform_binary(task_t);
+ struct BB62Event { unsigned ready,ms,pid; char text[212]; };
+ #define EV62N 1536u // c73: was 512 (c72 dropped 93)
+@@ -746,6 +746,7 @@
+     IOService *svc=bbSvc68;
+     if(!svc||!__atomic_load_n(&gGlinkMStarted,__ATOMIC_ACQUIRE)||native_modem_ipa[IFatalMs])return kIOReturnNotReady;
+     const unsigned rc=svc->messageClients(up?iokit_vendor_specific_msg(1):iokit_vendor_specific_msg(0),nullptr,0);
++    __atomic_fetch_add(&link84[up?1:0],1u,__ATOMIC_RELAXED);nstore(link84Ms[up?1:0],(unsigned)dMs(0));
+     event62("link95",up?"BasebandAlive":"BridgeDown",0,up,nload(sel369),0,rc);
+     return rc;
+ }
+@@ -788,27 +789,59 @@
+     event62("alive68","BasebandAlive",0,1,nload(sel369),0,rc);
+     // b13: Conservative one-shot 65 s self-heal if cold-boot CommCenter raced vmm-present (sysCC=0, ccOpen=0).
+     // Never globally modifies vmm-present (preserves c86 anti-white-Apple invariant).
+-    while(lossClock()<65000u && !native_modem_ipa[IFatalMs]){
+-        if(nload(bt[0].ccOpen)+nload(bt[2].ccOpen)+nload(bt[3].ccOpen)>0u)return;
+-        IOSleep(500);
+-    }
+-    if(__atomic_load_n(&gGlinkMStarted,__ATOMIC_ACQUIRE) && !native_modem_ipa[IFatalMs] &&
+-       nload(bbStage)==3u && (nload(bt[0].ccOpen)+nload(bt[2].ccOpen)+nload(bt[3].ccOpen))==0u){
++    // nm-r84 b1 (fix84=1): deadline = BasebandAlive + 20 s grace (floor 65 s), was a fixed 65 s from boot.
++    bool fix=true;
++    fix=pdxFix84(2u);
++    const unsigned deadline=fix?((unsigned)lossClock()+20000u>65000u?(unsigned)lossClock()+20000u:65000u):65000u;
++    nstore(ccHeal84[2],deadline);nstore(ccHeal84[3],fix?1u:0u);
++    for(unsigned tries=0;;){
++        while(lossClock()<deadline && !native_modem_ipa[IFatalMs]){
++            if(nload(bt[0].ccOpen)+nload(bt[2].ccOpen)+nload(bt[3].ccOpen)>0u)return;
++            IOSleep(500);
++        }
++        if(!__atomic_load_n(&gGlinkMStarted,__ATOMIC_ACQUIRE) || native_modem_ipa[IFatalMs] ||
++           nload(bbStage)!=3u || (nload(bt[0].ccOpen)+nload(bt[2].ccOpen)+nload(bt[3].ccOpen))!=0u)return;
+         const int pid=__atomic_load_n(&pdx_cc_pid71,__ATOMIC_ACQUIRE);
+-        if(pid>1 && !__atomic_exchange_n(&ccHealB13,1u,__ATOMIC_ACQ_REL)){
++        if(pid<=1)return;
++        if(!fix){
++            // b13 parity path
++            if(__atomic_exchange_n(&ccHealB13,1u,__ATOMIC_ACQ_REL))return;
+             char cname[32]={};
+             proc_name(pid,cname,(int)sizeof(cname));
+             if(!strcmp(cname,"CommCenter")){
+                 if(proc_t tp=proc_find(pid)){
+-                    psignal(tp,15); // SIGTERM: launchd immediately respawns CommCenter
+-                    proc_rele(tp);
++                    psignal(tp,15);proc_rele(tp);
+                     nstore(ccHealMsB13,(unsigned)lossClock());
+                     event62("ccHeal","SIGTERM",0,15,(unsigned)pid,nload(ccSys86),0);
+                 }
+-            }else{
+-                event62("ccHeal","skipName",0,0,(unsigned)pid,nload(ccSys86),0);
+-            }
++            }else event62("ccHeal","skipName",0,0,(unsigned)pid,nload(ccSys86),0);
++            return;
+         }
++        // fix84: voice/LPA busy -> defer up to 6 x 5 s, never consume the one-shot flag while deferring.
++        bool busy=false;
++        if(lk73){IOLockLock(lk73);busy=br76.voiceBusy132()||br76.lpaBusy136b();IOLockUnlock(lk73);}
++        if(busy){
++            __atomic_fetch_add(&ccHeal84[1],1u,__ATOMIC_RELAXED);
++            if(++tries>6)return;
++            IOSleep(5000);continue;
++        }
++        // Pin the proc first, then read its name: the held ref keeps the pid from being reaped/reused (no TOCTOU).
++        proc_t tp=proc_find(pid);
++        if(!tp)return;
++        char cname[32]={};
++        proc_name(pid,cname,(int)sizeof(cname));
++        if(strcmp(cname,"CommCenter")){
++            proc_rele(tp);
++            __atomic_fetch_add(&ccHeal84[0],1u,__ATOMIC_RELAXED);
++            event62("ccHeal","skipName",0,0,(unsigned)pid,nload(ccSys86),0);
++            return;   // flag not consumed
++        }
++        if(__atomic_exchange_n(&ccHealB13,1u,__ATOMIC_ACQ_REL)){proc_rele(tp);return;}
++        psignal(tp,15); // SIGTERM: launchd immediately respawns CommCenter
++        proc_rele(tp);
++        nstore(ccHealMsB13,(unsigned)lossClock());
++        event62("ccHeal","SIGTERM",0,15,(unsigned)pid,nload(ccSys86),1);
++        return;
+     }
+ }
+ // c60: preserve the physical DT and defer the runtime identity until the root volume is mounted.
+@@ -1485,6 +1518,112 @@
+             (unsigned)r.bounceDone,r.bounceCnt,(unsigned)r.bounceBusy,(unsigned)r.simAvail,f1);
+     }
+     if(!strcmp(op,"c73"))return status73(out,size);
++    if(!strcmp(op,"rst84")||!strncmp(op,"rst84 ",6)){
++        if(!lk73)return snprintf(out,size,"rst84 not ready\n");
++        const char *q=(!strncmp(op,"rst84 ",6))?(op+6):"";
++        while(*q==' ')++q;
++        int setEn=-1;
++        if(*q){
++            if((*q=='0'||*q=='1')&&!q[1])setEn=*q-'0';
++            else return snprintf(out,size,"usage: MODEM bb rst84 [0|1]\n");
++        }
++        IOLockLock(lk73);
++        auto &x=br76;
++        if(setEn>=0)pdxFix84Set(setEn?(pdxFix84Mask()|3u):(pdxFix84Mask()&~3u));
++        unsigned n=snprintf(out,size,"rst84 fix=%x cyc=%u base=%u total=%u decay=%u@%u stop=%u deny=0x%x sahOpen=%u notified=%u restart=%u linkDown=%u@%u linkUp=%u@%u heal=%u@%u skip=%u busy=%u dl=%u\n",
++            pdxFix84Mask(),x.cycles96,x.sahBase96,x.total96,x.decay96,x.lastDecayMs96,x.stopped91,x.recDeny132,sahOpens73,x.notified94,x.restart94,
++            nload(link84[0]),nload(link84Ms[0]),nload(link84[1]),nload(link84Ms[1]),nload(ccHealB13),nload(ccHealMsB13),nload(ccHeal84[0]),nload(ccHeal84[1]),nload(ccHeal84[2]));
++        for(unsigned i=0;i<8&&i<rst84n&&n<size;i++){
++            const Rst84 &e=rst84[(rst84n-1-i)%8];
++            n+=snprintf(out+n,size-n,"r%u ms=%u open=%u cyc=%u base=%u stop=%u deny=0x%x f=%u\n",i,e.ms,e.opens,e.cyc,e.base,e.stop,e.deny,e.flags);
++        }
++        IOLockUnlock(lk73);
++        return n<size?n:size;
++    }
++    if(!strcmp(op,"voice86")||!strncmp(op,"voice86 ",8)){
++        if(!lk73)return snprintf(out,size,"voice86 not ready\n");
++        if(op[7]){
++            const char *q=op+8;
++            if(q[0]=='0'&&(q[1]=='x'||q[1]=='X'))q+=2;
++            unsigned c=(unsigned)*q;
++            if(!c||q[1]||!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')))
++                return snprintf(out,size,"usage: MODEM bb voice86 [0-f]\n");
++            __atomic_store_n(&gVoice86,c<='9'?c-'0':(c|32u)-'a'+10u,__ATOMIC_RELAXED);
++        }
++        IOLockLock(lk73);
++        // QRTR discovery only, no QMI transaction or change of subscription.
++        unsigned instances[3]={},overflow[3]={};
++        for(unsigned i=0;i<CBQ_MAX_SERVERS;++i){
++            const auto &srv=br76.b.server[i];
++            if(!srv.present)continue;
++            unsigned j=srv.service==0x12?0:srv.service==0x21?1:srv.service==0x24?2:3;
++            if(j>=3)continue;
++            if(srv.instance<32)instances[j]|=1u<<srv.instance;else ++overflow[j];
++        }
++        unsigned n=(unsigned)snprintf(out,size,"voice86 mask=%x pass=%u reject=%u over=%u ims=%x/%u imsa=%x/%u pdc=%x/%u s2mux=%u active=%u audioE1=%u\n",
++            mask86(),gPass86,gReject86,gDeny85Over,instances[0],overflow[0],instances[1],overflow[1],
++            instances[2],overflow[2],br76.s2ImsUp135(),(unsigned)br76.voiceActive132,br76.audioE1Ok);
++        for(unsigned i=0;i<gDeny85N&&n+140<size;++i){
++            const Deny85 &e=gDeny85[i];
++            if(e.s!=9)continue;
++            n+=(unsigned)snprintf(out+n,size-n,"m=%x h=%u",e.m,e.hits);
++            for(unsigned k=0;k<e.nt;++k)n+=(unsigned)snprintf(out+n,size-n," %x/%u",e.t[k],e.l[k]);
++            n+=(unsigned)snprintf(out+n,size-n," +%x\n",e.more);
++        }
++        IOLockUnlock(lk73);
++        return n<size?n:size;
++    }
++    if(!strcmp(op,"deny85")||!strcmp(op,"feat85")||!strncmp(op,"feat85 ",7)){
++        if(!lk73)return snprintf(out,size,"feat85 not ready\n");
++        const char *q=(!strncmp(op,"feat85 ",7))?(op+7):"";
++        while(*q==' ')++q;
++        if(q[0]=='0'&&(q[1]=='x'||q[1]=='X'))q+=2;
++        if(*q){
++            if(q[1]||!((q[0]>='0'&&q[0]<='7')))return snprintf(out,size,"usage: MODEM bb feat85 [hex<=7]\n");
++            pdxFeat85Set((uint32_t)(q[0]-'0'));
++        }
++        IOLockLock(lk73);
++        unsigned n=(unsigned)snprintf(out,size,"feat85 mask=%x nas33=%u/%u mode=%x noNr=%u nrCancel=%u cb=%u/%u cat=%u/%u fail=%x deny85=%u over=%u\n",
++            pdxFeat85Mask(),gF85[0],gF85[1],gF85[6],gF85[8],gF85[9],gF85[2],gF85[3],gF85[4],gF85[5],gF85[7],gDeny85N,gDeny85Over);
++        for(unsigned i=0;i<gDeny85N&&n+160u<size;++i){
++            const Deny85 &e=gDeny85[i];
++            n+=(unsigned)snprintf(out+n,size-n,"d s=%x m=%x n=%u h=%u",e.s,e.m,e.n,e.hits);
++            for(unsigned k=0;k<e.nt&&n+24u<size;++k){
++                if(e.l[k]&&e.l[k]<=4u&&(e.s==3u||e.s==5u||e.s==10u))
++                    n+=(unsigned)snprintf(out+n,size-n," %x/%u=%x",(unsigned)e.t[k],(unsigned)e.l[k],(unsigned)e.v[k]);
++                else n+=(unsigned)snprintf(out+n,size-n," %x/%u",(unsigned)e.t[k],(unsigned)e.l[k]);
++            }
++            if(e.more&&n+8u<size)n+=(unsigned)snprintf(out+n,size-n," +%x",e.more);
++            if(n+1u<size){out[n++]='\n';out[n]=0;}
++        }
++        IOLockUnlock(lk73);
++        return n<size?n:size;
++    }
++    if(!strcmp(op,"fix84")||!strncmp(op,"fix84 ",6)){
++        if(!lk73)return snprintf(out,size,"fix84 not ready\n");
++        const char *q=(!strncmp(op,"fix84 ",6))?(op+6):"";
++        while(*q==' ')++q;
++        if(q[0]=='0'&&(q[1]=='x'||q[1]=='X'))q+=2;
++        if(*q){
++            uint32_t m=0;unsigned d=0;
++            for(;*q&&d<4u;++q,++d){
++                const char c=*q;
++                const int v=(c>='0'&&c<='9')?c-'0':(c>='a'&&c<='f')?c-'a'+10:(c>='A'&&c<='F')?c-'A'+10:-1;
++                if(v<0)return snprintf(out,size,"usage: MODEM bb fix84 [hex<=7ff]\n");
++                m=(m<<4)|(uint32_t)v;
++            }
++            if(*q||m>0x7ffu)return snprintf(out,size,"usage: MODEM bb fix84 [hex<=7ff]\n");
++            pdxFix84Set(m);
++        }
++        IOLockLock(lk73);
++        const auto &x=br76;const auto &s=x.s84;const auto &r=x.s2Roam134;
++        const unsigned n=snprintf(out,size,"fix84 mask=%03x lte=%u/auto%u retry=%u clr=%u/%u/%u nrRest=%u/%u full=%u heal=%u/%u cool=%u abort=%u s1rd=%u/%u/%u skipMan=%u mode=%u/%04x rej68np=%u vinUnk=%u/0x%x inCap=%u dl6c=%u 6c=%u/%u/%u/%x\n",
++            pdxFix84Mask(),(unsigned)r.lteOnly,(unsigned)s.autoLte,s.lteRetry,s.lteClrLpm,s.lteClrPlmn,s.lteClrTimer,(unsigned)s.nrRestore,s.nrRestoreOk,
++            s.lteFullSince,(unsigned)x.s2Stab136b.healCount,s.healTotal,x.coolMs84(),s.bounceAbort,s.s1ReadOk,s.s1ReadErr,s.s1ReadBad,s.s1SkipManual,s.s1ModeUsed,(unsigned)s.s1Mode,
++            s.rej68NoPlmn,x.lpa133.vinylUnk84,x.lpa133.lastUnkSub84,x.lpa133.inCap84(),(unsigned)pdxFix84(0x400u),g6c84[0],g6c84[1],g6c84[2],g6c84[3]);
++        IOLockUnlock(lk73);
++        return n<size?n:size;
++    }
+     if(!strcmp(op,"c74"))return status74(out,size);
+     if(!strcmp(op,"s2stab136b")||!strcmp(op,"s2stab")||!strncmp(op,"s2stab ",7)){
+         if(!lk73)return snprintf(out,size,"s2stab136b not ready\n");
+--- a/drivers/modem/PdxBoot73.inc
++++ b/drivers/modem/PdxBoot73.inc
+@@ -17,6 +17,9 @@
+ 
+ static Sah73 sah73;
+ static unsigned boot73,img73,imgBytes73,imgHead73[4],reg73[3],regOther73,regLast73,sahOpens73;
++// nm-r84 b1: reset-loop ring {ms, sahOpens, cycles96, base, stopped, recDeny, check|sent<<1}
++struct Rst84 { unsigned ms,opens,cyc,base,stop,deny,flags; };
++static Rst84 rst84[8];static unsigned rst84n,link84[2],link84Ms[2];
+ static const char *const pname73[4]={"sahara","qmux1","pbl","qmux2"};
+ static void push73(unsigned p,const void *d,unsigned n){   // lk73 held
+     Chan73 &c=ch73[p];
+@@ -83,7 +86,7 @@
+         if(c.r[i].owner==owner){ended[n++]=c.r[i];memmove(&c.r[i],&c.r[i+1],(--c.nr-i)*sizeof c.r[0]);}
+         else i++;
+     }
+-    const bool lost=(p==1||p==3)&&sahOpens73==br76.cycles96+1&&!native_modem_ipa[IFatalMs]&&br76.ending95(p/2,n);
++    const bool lost=(p==1||p==3)&&sahOpens73==br76.sahBase96+br76.cycles96+1&&!native_modem_ipa[IFatalMs]&&br76.ending95(p/2,n);
+     c.aborts+=n;IOLockWakeup(lk73,&ch73[p],false);
+     IOLockUnlock(lk73);
+     for(unsigned i=0;i<n;i++)finish73(ended[i],kIOReturnAborted,nullptr,0);
+@@ -100,8 +103,9 @@
+     if(!lock73())return;
+     IOLockLock(lk73);
+     const unsigned sent=boot73;boot73=0;sahOpens73++;br76.sahOpens93=sahOpens73;
+-    bool check=sent&&sahOpens73==br76.cycles96+2&&!native_modem_ipa[IFatalMs]&&br76.recover94();
++    bool check=sent&&sahOpens73==br76.sahBase96+br76.cycles96+2&&!native_modem_ipa[IFatalMs]&&br76.recover94();
+     if(sahOpens73>1&&!check)br76.stop91(6);
++    {Rst84 &e=rst84[rst84n++%8];e={dMs(0),sahOpens73,br76.cycles96,br76.sahBase96,br76.stopped91,br76.recDeny132,(check?1u:0u)|(sent?2u:0u)};}
+     if(sent){
+         if(sahOpens73==1)br76.close91(7);
+         ch73[0].count=0;ch73[0].head=0;
+@@ -116,7 +120,7 @@
+         for(unsigned i=0;i<35;++i){
+             IOSleep(2);
+             IOLockLock(lk73);
+-            verified=br76.confirmed94&&!br76.stopped91&&sahOpens73==br76.cycles96+1;
++            verified=br76.confirmed94&&!br76.stopped91&&sahOpens73==br76.sahBase96+br76.cycles96+1;
+             IOLockUnlock(lk73);
+             if(verified||native_modem_ipa[IFatalMs])break;
+         }
+--- a/drivers/modem/PdxBridge76.h
++++ b/drivers/modem/PdxBridge76.h
+@@ -714,6 +714,62 @@
+         uint8_t lastVinylDenySub, lastVinylDenyLen;
+         unsigned vinylDeny0x1000Cnt, set33MinOk;
+     } s2Stab136b = {};
++    // nm-r84 b2 (fix84 bits 0x04/0x08/0x10/0x20/0x80): pure RAM, telemetry 0 PII.
++    static constexpr unsigned kLteRetryMs84 = 600000u;     // NR re-try after 10 min stable LTE, x2 each retry (cap x16)
++    static constexpr unsigned kLtePlmnMinMs84 = 60000u;
++    static constexpr unsigned kHealStableMs84 = 600000u;   // heal budget refills only after 10 min full service
++    static constexpr unsigned kHealTotalMax84 = 8u;
++    struct S84 {
++        uint8_t autoLte, nrRestore, s1PrefOk, s1NetSel;
++        uint16_t regMcc, regMnc, s1Mode;
++        unsigned fbMs, lteFullSince, lteRetry, lteClrLpm, lteClrPlmn, lteClrTimer, nrRestoreOk;
++        unsigned healTotal, healTotalReset, bounceAbort;
++        unsigned s1PrefMs, s1ReadOk, s1ReadErr, s1ReadBad, s1SkipManual, s1ModeUsed, rej68NoPlmn;
++    } s84 = {};
++    bool healRoom84(const S2Stab136b &st)const{
++        return st.healCount<kS2HealMax136b&&(!pdxFix84(8u)||s84.healTotal<kHealTotalMax84);
++    }
++    unsigned coolMs84()const{
++        if(!pdxFix84(8u))return kS2BounceCoolMs136b;
++        const unsigned sh=s84.healTotal<4u?s84.healTotal:4u;
++        return kS2BounceCoolMs136b<<sh;
++    }
++    void noteLteFb84(unsigned now){
++        s84.autoLte=1u;s84.fbMs=now;s84.lteFullSince=0u;s84.regMcc=0u;s84.regMnc=0u;
++    }
++    bool ltePlmnMoved84(unsigned now)const{
++        return s84.regMcc&&subNet132[1].mcc&&(subNet132[1].mcc!=s84.regMcc||subNet132[1].mnc!=s84.regMnc)&&
++               s84.fbMs&&now>=s84.fbMs&&now-s84.fbMs>=kLtePlmnMinMs84;
++    }
++    bool lteRecoverDue84(unsigned now)const{
++        if(!pdxFix84(4u)||!s84.autoLte)return false;
++        const auto &r=s2Roam134;
++        if(!r.lteOnly||r.step!=S2Done134||subNet132[1].reg!=1u||r.bounceBusy)return false;
++        if(ltePlmnMoved84(now))return true;
++        const unsigned sh=s84.lteRetry<4u?s84.lteRetry:4u;
++        return s84.lteFullSince&&now>=s84.lteFullSince&&now-s84.lteFullSince>=(kLteRetryMs84<<sh);
++    }
++    void clearLteOnly84(unsigned why){
++        auto &r=s2Roam134;
++        r.lteOnly=0u;r.lteFbDone=0u;r.set33Slim=0u;r.sawNrRej=0u;r.nrRejMs=0u;r.needInit=1u;
++        s84.autoLte=0u;s84.nrRestore=1u;s84.lteFullSince=0u;
++        if(why==0u)++s84.lteClrLpm;
++        else{if(why==1u)++s84.lteClrPlmn;else ++s84.lteClrTimer;if(s84.lteRetry<255u)++s84.lteRetry;}
++        if(s2StabEn136b){auto &st=s2Stab136b;st.ltePending=0u;st.rejStreak=0u;st.rejPostLteStreak=0u;st.rejBouncePending=0u;}
++    }
++    bool lteRecover84(unsigned now){
++        if(!pdxFix84(4u)||!s84.autoLte)return false;
++        const auto &r=s2Roam134;
++        if(!r.lteOnly){s84.autoLte=0u;return false;}
++        const bool full=(subNet132[1].reg==1u&&r.srvStatus==2u);
++        if(full){
++            if(!s84.lteFullSince)s84.lteFullSince=now;
++            if(!s84.regMcc&&subNet132[1].mcc){s84.regMcc=subNet132[1].mcc;s84.regMnc=subNet132[1].mnc;}
++        }else s84.lteFullSince=0u;
++        if(!lteRecoverDue84(now))return false;
++        clearLteOnly84(ltePlmnMoved84(now)?1u:2u);
++        return true;
++    }
+     static inline bool isMultiRejCause136b(uint8_t c){
+         return c==11u||c==12u||c==13u||c==14u||c==15u;
+     }
+@@ -739,7 +795,7 @@
+         return true;
+     }
+     bool s2CoolOk136b(unsigned now)const{
+-        return !s2Stab136b.lastBounceMs||(now>=s2Stab136b.lastBounceMs&&now-s2Stab136b.lastBounceMs>=kS2BounceCoolMs136b);
++        return !s2Stab136b.lastBounceMs||(now>=s2Stab136b.lastBounceMs&&now-s2Stab136b.lastBounceMs>=coolMs84());
+     }
+     void setS2Stab136b(bool on){
+         const uint8_t next=on?1u:0u;
+@@ -776,6 +832,7 @@
+             if(!st.fullSinceMs)st.fullSinceMs=now;
+             else if(now>=st.fullSinceMs&&now-st.fullSinceMs>=kS2FullResetMs136b){
+                 if(st.healCount>0u){st.healCount=0u;++st.healResetCnt;}
++                if(pdxFix84(8u)&&s84.healTotal&&now-st.fullSinceMs>=kHealStableMs84){s84.healTotal=0u;++s84.healTotalReset;}
+             }
+             return;
+         }
+@@ -845,6 +902,9 @@
+             if((v=cbq_tlv(p+7u,n-7u,0x10u,&l))&&l>=4u){
+                 const uint16_t mcc=cbq_rd16(v),mnc=cbq_rd16(v+2u);
+                 if(mcc<=999u&&mnc<=999u){r.lastRejMcc=mcc;r.lastRejMnc=mnc;rejMcc=mcc;rejMnc=mnc;}
++            }else if(pdxFix84(0x80u)){
++                // nm-r84 b2: no PLMN TLV -> attribute to the camped PLMN (0 = unknown), never to a stale old reject.
++                rejMcc=subNet132[1].mcc;rejMnc=subNet132[1].mnc;++s84.rej68NoPlmn;
+             }
+             const unsigned now=dMs(0)?dMs(0):1u;
+             if(r.lastRejRat==0x0cu&&(r.lastRejCause==27u||r.lastRejCause==11u||r.lastRejCause==15u||
+@@ -920,6 +980,7 @@
+             st.noSrvSinceMs=0u;st.fullSinceMs=0u;st.lastBounceMs=0u;
+             ++st.profileSyncCnt;
+         }
++        s84.autoLte=0u;s84.nrRestore=0u;s84.lteRetry=0u;s84.lteFullSince=0u;s84.healTotal=0u;
+     }
+     void setS2Roam134(bool en){
+         const uint8_t next=en?1u:0u;
+@@ -949,7 +1010,7 @@
+         if(r.bounceBusy)return;
+         r.manualAction=act;
+         if(act==1u){r.lteOnly=0u;r.set33Slim=0u;}
+-        else if(act==2u){r.lteOnly=1u;r.lteFbDone=1u;r.set33Slim=0u;}
++        else if(act==2u){r.lteOnly=1u;r.lteFbDone=1u;r.set33Slim=0u;s84.autoLte=0u;}
+         else if(act==3u){r.lteOnly=0u;r.set33Slim=0u;}
+         else if(act==6u){r.bounceDone=0u;}
+         if(r.step==S2Done134)r.step=S2Idle134;
+@@ -1079,12 +1140,13 @@
+                     const auto &st=s2Stab136b;
+                     if(st.ltePending&&st.lastRejMs&&now>=st.lastRejMs&&now-st.lastRejMs>=kS2RejFbDelayMs136b)return true;
+                     const bool s2SimRdy=(tape.sec132.state==7u&&r.simAvail==1u);
+-                    if(s2SimRdy&&st.healCount<kS2HealMax136b&&s2CoolOk136b(now)&&s2BounceSafe136b()){
++                    if(s2SimRdy&&healRoom84(st)&&s2CoolOk136b(now)&&s2BounceSafe136b()){
+                         if(st.rejBouncePending&&r.lteOnly)return true;
+                         if(st.noSrvSinceMs&&now>=st.noSrvSinceMs&&now-st.noSrvSinceMs>=kS2NoSrvHealMs136b)return true;
+                     }
+                 }
+             }
++            if(lteRecoverDue84(now))return true;
+             if(s2StabEn136b&&subNet132[1].reg==1u&&r.srvStatus==2u&&s2Stab136b.healCount>0u&&
+                s2Stab136b.fullSinceMs&&now>=s2Stab136b.fullSinceMs&&now-s2Stab136b.fullSinceMs>=kS2FullResetMs136b)return true;
+         }
+@@ -1112,7 +1174,7 @@
+                tape.seen92&&tape.states[0]==1u&&tape.latest92.primary==2u&&
+                nasPool128[0].slot1&&nasPool128[0].bindState==2u&&
+                !voiceBusy132()&&!wmsSmsWin128&&!ddsSwitching132&&!uiDds135.valid&&
+-               !u125Busy136b(now)&&!nas4b132.inFlight&&!s2Roam134.bounceBusy;
++               !u125Busy136b(now)&&!nas4b132.inFlight&&!s2Roam134.bounceBusy&&!(pdxFix84(0x20u)&&lpaBusy136b());
+     }
+     bool s1GuardReadyNow136b(unsigned now)const{
+         if(!s1GuardSafe136b())return false;
+@@ -1138,7 +1200,9 @@
+         if(st.s1SawOffMode){st.s1SawOffMode=0u;st.s1GuardUsed=0u;st.s1LastGuardMs=0u;st.s1NoSrvSinceMs=0u;}
+         if(st.s1Step!=0u){
+             if(now>=st.s1StepMs&&now-st.s1StepMs>=5000u){
+-                if(st.s1Step==1u)++st.s1Reg22Err;else ++st.s1Set33Err;
++                if(st.s1Step==1u)++st.s1Reg22Err;
++                else if(st.s1Step==3u){++s84.s1ReadErr;st.s1LastGuardMs=now;++st.s1GuardUsed;}
++                else ++st.s1Set33Err;
+                 st.s1Step=0u;
+             }
+             return;
+@@ -1153,6 +1217,17 @@
+         if(subNet132[0].srvCnt==0u)return;
+         if(!st.s1NoSrvSinceMs)st.s1NoSrvSinceMs=now;
+         if(!s1GuardReadyNow136b(now))return;
++        const bool rf84=pdxFix84(0x20u);
++        if(rf84){
++            // nm-r84 b2: read slot-1 0x0034 first; never overwrite a manual network selection, never guess mode_pref.
++            if(!(s84.s1PrefMs&&now>=s84.s1PrefMs&&now-s84.s1PrefMs<5000u)){
++                if(sendS1Nas136b(0x0034u,nullptr,0u)){st.s1Step=3u;st.s1StepMs=now;}
++                return;
++            }
++            s84.s1PrefMs=0u;
++            if(!s84.s1PrefOk){++s84.s1ReadBad;st.s1LastGuardMs=now;++st.s1GuardUsed;return;}
++            if(st.s1GuardUsed==0u&&s84.s1NetSel==1u){++s84.s1SkipManual;st.s1LastGuardMs=now;++st.s1GuardUsed;return;}
++        }
+         if(st.s1GuardUsed==0u){
+             // Zero-EFS NAS 0x0022 (AUTOMATIC, change_duration=0 POWER_CYCLE)
+             const uint8_t tlvs22[8]={0x01u,0x01u,0x00u,0x01u,0x11u,0x01u,0x00u,0x00u};
+@@ -1161,7 +1236,8 @@
+             }
+         }else{
+             // Zero-EFS NAS 0x0033 (exact sendWmsNasMode128 16B format proven on SM8550: mode_pref + change_duration=0 + usage_pref)
+-            const uint16_t mp=wmsOrigMode128?wmsOrigMode128:0x005cu;
++            const uint16_t mp=wmsOrigMode128?wmsOrigMode128:((rf84&&s84.s1Mode)?s84.s1Mode:0x005cu);
++            if(rf84&&!wmsOrigMode128&&s84.s1Mode)++s84.s1ModeUsed;
+             const uint8_t u=(imsEn129&&u125.targetUsage129==1u)?1u:2u;
+             const uint8_t tlvs33[16]={
+                 0x11u,0x02u,0x00u,(uint8_t)mp,(uint8_t)(mp>>8),
+@@ -1174,6 +1250,20 @@
+         }
+     }
+     bool replyS1Guard136b(uint16_t msg,const uint8_t *p,unsigned n){
++        if(msg==0x0034u&&s2Stab136b.s1Step==3u){
++            uint32_t l=0;const uint8_t *vr=cbq_tlv(p+7u,n-7u,2u,&l);
++            const bool ok=vr&&l==4u&&cbq_rd16(vr)==0u&&cbq_rd16(vr+2u)==0u;
++            const uint8_t *v11=ok?cbq_tlv(p+7u,n-7u,0x11u,&l):nullptr;
++            const bool m11=v11&&l==2u;
++            s84.s1Mode=m11?cbq_rd16(v11):0u;
++            const uint8_t *v16=ok?cbq_tlv(p+7u,n-7u,0x16u,&l):nullptr;
++            s84.s1NetSel=(v16&&l>=1u)?v16[0]:0u;
++            s84.s1PrefOk=(ok&&m11)?1u:0u;
++            if(s84.s1PrefOk)++s84.s1ReadOk;
++            s84.s1PrefMs=dMs(0)?dMs(0):1u;
++            s2Stab136b.s1Step=0u;
++            return true;
++        }
+         if(msg!=0x0022u&&msg!=0x0033u)return false;
+         auto &st=s2Stab136b;
+         uint32_t l=0;const uint8_t *vr=cbq_tlv(p+7u,n-7u,2u,&l);
+@@ -1190,9 +1280,10 @@
+         const auto &st=s2Stab136b;
+         if(s2RoamReady134()&&nasPool128[1].slot1&&nasPool128[1].bindState==2u&&r.step==S2Done134){
+             if(st.ltePending)return true;
+-            if(st.rejBouncePending&&r.lteOnly&&st.healCount<kS2HealMax136b)return true;
+-            if(st.noSrvSinceMs&&st.healCount<kS2HealMax136b)return true;
++            if(st.rejBouncePending&&r.lteOnly&&healRoom84(st))return true;
++            if(st.noSrvSinceMs&&healRoom84(st))return true;
+             if(st.fullSinceMs&&st.healCount>0u)return true;
++            if(pdxFix84(4u)&&s84.autoLte&&r.lteOnly)return true;
+             if(subNet132[1].reg!=1u&&(!r.bounceDone||!r.lteFbDone||!r.reg22Done))return true;
+         }
+         if(nasPoolEn128&&nasPool128[0].slot1&&nasPool128[0].bindState==2u&&tape.seen92&&tape.states[0]==1u&&tape.latest92.primary==2u){
+@@ -1219,6 +1310,7 @@
+         if(r.sawOffMode){
+             r.sawOffMode=0u;
+             r.bounceDone=0u;
++            if(pdxFix84(4u)&&r.lteOnly&&s84.autoLte){clearLteOnly84(0u);s84.lteRetry=0u;}
+             if(s2StabEn136b){
+                 auto &st=s2Stab136b;
+                 st.healCount=0u;st.healActive=0u;st.rejStreak=0u;st.rejPostLteStreak=0u;
+@@ -1229,6 +1321,15 @@
+         }
+         if(s2StabEn136b)updateS2StabTimers136b(now);
+         if(r.bounceBusy){
++            if(pdxFix84(0x10u)&&(r.step==S2WaitBounceOff134||r.step==S2BounceWait134)&&
++               (lpaBusy136b()||ddsSwitching132||uiDds135.valid)){
++                // nm-r84 b2: LPA/DDS started mid-bounce -> stop here; the regular 0x4b worker restores 0x03 when safe.
++                ++s84.bounceAbort;
++                r.bounceBusy=0u;r.step=S2Idle134;r.boundPort=0u;r.needInit=1u;
++                nas4b132.wantMask=0x03u;nas4b132.retries=0u;
++                if(s2StabEn136b){s2Stab136b.healActive=0u;s2Stab136b.noSrvSinceMs=0u;s2Stab136b.lastBounceMs=now;}
++                return;
++            }
+             if(r.step==S2WaitBounceOff134){
+                 if(nas4b132.ackMask==0x01u&&!nas4b132.inFlight){
+                     r.step=S2BounceWait134;r.stepMs=now;
+@@ -1301,9 +1402,11 @@
+             }
+             return;
+         }
++        if(r.step==S2Done134)lteRecover84(now);
+         if(r.needInit||r.rounds==0u){
+             r.needInit=0u;
+-            const bool lteMis136b=(s2StabEn136b&&r.lteOnly!=0u&&(!r.prefValid||(r.modePref&0x0040u)!=0u));
++            const bool lteMis136b=(s2StabEn136b&&r.lteOnly!=0u&&(!r.prefValid||(r.modePref&0x0040u)!=0u))||
++                                  (pdxFix84(4u)&&s84.nrRestore&&r.lteOnly==0u&&(!r.prefValid||(r.modePref&0x0040u)==0u));
+             if(!lteMis136b&&subNet132[1].reg==1u&&r.prefValid&&r.roamPref==0x00ffu&&r.netSelPref==0u){
+                 r.step=S2Done134;r.doneMs=now;r.refreshSent=0u;
+                 return;
+@@ -1330,18 +1433,18 @@
+                 const bool s2Full=(subNet132[1].reg==1u&&r.srvStatus==2u);
+                 if(st.ltePending&&!s2Full&&st.lastRejMs&&now>=st.lastRejMs&&now-st.lastRejMs>=kS2RejFbDelayMs136b){
+                     st.ltePending=0u;st.rejPostLteStreak=0u;st.lastLteFbMs=now;++st.rejLteFbCnt;
+-                    r.lteOnly=1u;r.lteFbDone=1u;r.set33Slim=2u;++r.rounds;
++                    r.lteOnly=1u;r.lteFbDone=1u;r.set33Slim=2u;++r.rounds;noteLteFb84(now);
+                     if(sendS2Set33Stage136b(true,2u)){r.step=S2WaitSet33_134;r.stepMs=now;}
+                     return;
+                 }
+                 const bool s2SimRdy=(tape.sec132.state==7u&&r.simAvail==1u);
+-                if(st.rejBouncePending&&r.lteOnly&&!s2Full&&s2SimRdy&&st.healCount<kS2HealMax136b&&s2CoolOk136b(now)&&s2BounceSafe136b()){
++                if(st.rejBouncePending&&r.lteOnly&&!s2Full&&s2SimRdy&&healRoom84(st)&&s2CoolOk136b(now)&&s2BounceSafe136b()){
+                     st.rejBouncePending=0u;st.rejPostLteStreak=0u;st.rejStreak=0u;st.noSrvSinceMs=0u;
+-                    if(startS2Bounce134(now)){++st.healCount;++st.rejBounceCnt;st.healActive=1u;return;}
++                    if(startS2Bounce134(now)){++st.healCount;++s84.healTotal;++st.rejBounceCnt;st.healActive=1u;return;}
+                 }
+             }
+             if(r.sawNrRej&&!r.lteFbDone&&r.nrRejMs&&now>=r.nrRejMs&&now-r.nrRejMs>=3000u){
+-                r.lteOnly=1u;r.lteFbDone=1u;r.set33Slim=s2StabEn136b?2u:0u;++r.rounds;
++                r.lteOnly=1u;r.lteFbDone=1u;r.set33Slim=s2StabEn136b?2u:0u;++r.rounds;noteLteFb84(now);
+                 if(s2StabEn136b){s2Stab136b.ltePending=0u;s2Stab136b.lastLteFbMs=now;++s2Stab136b.rejLteFbCnt;}
+                 if(sendS2Set33Stage136b(true,r.set33Slim)){r.step=S2WaitSet33_134;r.stepMs=now;}
+                 return;
+@@ -1355,13 +1458,13 @@
+                 auto &st=s2Stab136b;
+                 const bool s2SimRdy=(tape.sec132.state==7u&&r.simAvail==1u);
+                 if(s2SimRdy&&st.noSrvSinceMs&&now>=st.noSrvSinceMs&&now-st.noSrvSinceMs>=kS2NoSrvHealMs136b&&
+-                   st.healCount<kS2HealMax136b&&s2CoolOk136b(now)&&s2BounceSafe136b()){
++                   healRoom84(st)&&s2CoolOk136b(now)&&s2BounceSafe136b()){
+                     st.noSrvSinceMs=0u;st.rejBouncePending=0u;st.rejPostLteStreak=0u;
+-                    if(startS2Bounce134(now)){++st.healCount;++st.healCnt;st.healActive=1u;return;}
++                    if(startS2Bounce134(now)){++st.healCount;++s84.healTotal;++st.healCnt;st.healActive=1u;return;}
+                 }
+             }
+             if(!r.lteFbDone&&r.doneMs&&now>=r.doneMs&&now-r.doneMs>=35000u){
+-                r.lteOnly=1u;r.lteFbDone=1u;r.set33Slim=s2StabEn136b?2u:0u;++r.rounds;
++                r.lteOnly=1u;r.lteFbDone=1u;r.set33Slim=s2StabEn136b?2u:0u;++r.rounds;noteLteFb84(now);
+                 if(s2StabEn136b){s2Stab136b.ltePending=0u;s2Stab136b.lastLteFbMs=now;}
+                 if(sendS2Set33Stage136b(true,r.set33Slim)){r.step=S2WaitSet33_134;r.stepMs=now;}
+                 return;
+@@ -1397,6 +1500,7 @@
+         if(msg==0x0033u){
+             if(res==0u||err==0x1au){
+                 ++r.nas33Ok;
++                if(s84.nrRestore&&!r.lteOnly){s84.nrRestore=0u;++s84.nrRestoreOk;}
+                 if(s2StabEn136b&&r.set33Slim>=2u)++s2Stab136b.set33MinOk;
+                 if(sendS2Nas134(0x0034u,nullptr,0u)){r.step=S2WaitPost34_134;r.stepMs=now;}
+                 else{r.step=S2Done134;r.doneMs=now;}
+@@ -3295,6 +3399,7 @@
+     // Five one-shot, read-only transactions: UIM/DMS on private ports, NAS on a borrowed CC port (c105). Never inject their replies into CC.
+     void work89(){
+         if(stopped91)return;
++        decay96Tick(dMs(0));
+         work93();
+         workSec132();
+         workNas4b132();
+@@ -3426,6 +3531,23 @@
+         const unsigned maxJobLen=((voice130&&s==9&&m==0x20)||(wmsEn128&&s==5u)||(imsEn129&&s==4u))?(unsigned)(sizeof jobs[0].sdu-16u):(dsdsEn132&&s==11u&&m==0x26u?336u:263u);
+         const bool capOk=nasPoolEn128&&s==3u?(count<255u):(count<256u);
+         bool permit=!apn&&!stopped91&&(!restart94||notified94)&&r.kind==CBQ_TO_MODEM&&s&&!full107&&scope91(s,m,p+13,n-13,wmsEn128!=0,imsEn129!=0,voice130!=0,dsdsEn132!=0,s2RoamEn134!=0,s2SvcEn135!=0)&&policy90(s,m,p+13,n-13,wmsEn128!=0,imsEn129!=0,voice130!=0,dsdsEn132!=0,s2SvcEn135!=0)&&r.len<=maxJobLen&&capOk;
++        if(!permit&&!apn&&!stopped91&&(!restart94||notified94)&&r.kind==CBQ_TO_MODEM&&s&&!full107&&r.len<=maxJobLen&&capOk&&
++           pdxFeat85Mask()&&feat85Permit(s,m,p+13,n-13,wmsEn128!=0)){
++            permit=true;
++            if(s==3u&&m==0x33u&&gF85[8]){s84.autoLte=0u;s84.nrRestore=0u;++gF85[9];} // user chose no-NR: never fight it
++        }
++        if(s==9&&voice130&&r.kind==CBQ_TO_MODEM){
++            const unsigned vm=mask86();
++            if(vm&&permit&&m==0x20){
++                uint32_t len=0;
++                const uint8_t *ct=cbq_tlv(p+13,n-13,0x10,&len);
++                if(ct&&(len!=1||*ct==9||*ct==11))permit=false;
++            }
++            if(vm&&((m==0x31&&(vm&1))||(!permit&&m!=0x20))){
++                permit=!apn&&!stopped91&&(!restart94||notified94)&&!full107&&r.len<=maxJobLen&&capOk&&
++                       voice86(vm,m,p+13,n-13);
++            }
++        }
+         if(permit&&s2SvcEn135&&s==42u&&m==0x34u){
+             uint32_t l10=0,l11=0;
+             const uint8_t *v10=cbq_tlv(p+13,n-13,0x10u,&l10);
+@@ -3483,6 +3605,10 @@
+                 else {a->high=t;a->hiLen=cbq_rd16(p+i+1);}
+             }
+         }
++        if(s==9&&r.kind==CBQ_TO_MODEM&&(m==0x29||m==0x2a||(m>=0x30&&m<=0x3c))){
++            if(permit)++gPass86;else ++gReject86;
++        }
++        if(!permit&&r.kind==CBQ_TO_MODEM&&s&&s<0xe0u)deny85(s,m,p+13,n-13);
+         if(permit){
+             if(s==11&&m==47&&!tape.ready&&!held89){
+                 waiting89.r=r;memcpy(waiting89.sdu,p+6,r.len);held89=dMs(0);log100(ch,p,r,3);return;
+--- a/drivers/modem/PdxLifecycle91.inc
++++ b/drivers/modem/PdxLifecycle91.inc
+@@ -84,6 +84,16 @@
+     unsigned ended95,down95,rcDown95;
+     static constexpr unsigned kMaxRecoveryCycles96 = 4u;
+     unsigned cycles96,done96,configs96,prevDown96,prevUp96,prevRequest96;
++    // nm-r84 b1 (fix84): cycles96 counts recoveries inside the current window only. sahBase96 keeps the
++    // sahOpens73 == sahBase96+cycles96+1 invariant after a stable-period decay. fix84=0 -> sahBase96 stays 0 (c136b/b13 parity).
++    static constexpr unsigned kStableDecayMs96 = 180000u;
++    unsigned sahBase96,total96,decay96,lastDecayMs96;
++    void decay96Tick(unsigned now){
++        if(!pdxFix84(1u)||stopped91||cycles96<2u||!notified94||!confirmed94||down95||restart94==0u||count||stallStart91||verifySlot90)return;
++        if(now<notified94||now-notified94<kStableDecayMs96)return;
++        const unsigned drop=cycles96-1u;   // keep floor 1: reopened123()/begin96 semantics unchanged
++        sahBase96+=drop;total96+=drop;cycles96=1u;++decay96;lastDecayMs96=now;
++    }
+     void begin96(){
+         if(!cycles96||cycles96>=kMaxRecoveryCycles96||!notified94||stopped91||!confirmed94||!down95||!resetRequest92)return;
+         prevDown96=down95;prevUp96=notified94;prevRequest96=resetRequest92;
+--- a/drivers/modem/PdxLpa133.h
++++ b/drivers/modem/PdxLpa133.h
+@@ -56,7 +56,9 @@
+     static constexpr uint32_t kSegments = 512u;
+     static constexpr uint32_t kChunk = 1500u;
+     static constexpr uint32_t kApduData = 255u;
+-    static constexpr uint32_t kInCap = 98304u;
++    static constexpr uint32_t kInCap = 262144u;        // nm-r84 b2: storage 256 KB
++    static constexpr uint32_t kInCapLegacy = 98304u;   // fix84 bit 0x200 off -> c136b 96 KB limit
++    uint32_t inCap84() const { return pdxFix84(0x200u) ? kInCap : kInCapLegacy; }
+     static constexpr uint32_t kRespCap = 16384u;
+     static constexpr uint32_t kCacheEntries = 6u;
+     static constexpr uint32_t kCacheSlotSize = 2048u;
+@@ -139,6 +141,7 @@
+ 
+     // Telemetry counters (strictly 0 PII).
+     uint32_t vinylRx, vinylTx, vinylInd, vinylDeny;
++    uint32_t vinylUnk84, lastUnkSub84;
+     uint32_t openChCnt, apduCnt, closeChCnt, uimErrCnt, openRetryCnt;
+     uint32_t cntList, cntEid, cntInfo, cntCaps, cntCsn, cntEnable, cntDisable;
+     uint32_t cntDelete, cntReset, cntChal, cntAuth, cntPrep, cntBpp, cntCancel, cntSess, cntOther;
+@@ -451,7 +454,7 @@
+     bool reserveIn(uint32_t room, uint32_t *offOut) const {
+         uint32_t at = 0;
+         for (uint32_t pass = 0; pass <= kJobs; ++pass) {
+-            if (at > kInCap || room > kInCap - at) return false;
++            if (at > inCap84() || room > inCap84() - at) return false;
+             bool hit = false;
+             for (uint32_t i = 0; i < kJobs; ++i) {
+                 const Job &j = jobs[i];
+@@ -508,6 +511,11 @@
+                     // does not use legacy Vinyl FW update; reply NOT_SUPPORTED cleanly with 0 deny.
+                     err = CBQ_ERR_NOT_SUPPORTED;
+                     ++cntOther;
++                } else if (pdxFix84(0x100u)) {
++                    // nm-r84 b2: unknown legacy Vinyl sub-command -> answer NOT_SUPPORTED instead of silence (host timeout).
++                    err = CBQ_ERR_NOT_SUPPORTED;
++                    ++vinylUnk84;
++                    lastUnkSub84 = cmdv[0];
+                 } else {
+                     lastDenyMsg = msg;
+                     ++vinylDeny;
+@@ -576,11 +584,11 @@
+                     if (cmd == kCmdLoadBpp && payload && !payload[0]) {
+                         uint32_t tag = 0, declared = 0;
+                         const uint32_t hdr = derHeader(payload + 5u, bytes, &tag, &declared);
+-                        if (!hdr || tag != 0xbf36u || hdr > kInCap || declared > kInCap - hdr || bytes > hdr + declared)
++                        if (!hdr || tag != 0xbf36u || hdr > inCap84() || declared > inCap84() - hdr || bytes > hdr + declared)
+                             err = kErrInvalidArg;
+                         else cap = hdr + declared;
+                     }
+-                    if (!err && cap > kInCap) err = kErrInvalidArg;
++                    if (!err && cap > inCap84()) err = kErrInvalidArg;
+                     if (!err && (freeJob < 0 || !reserveIn(cap, &off))) err = kErrDeviceInUse;
+                     if (!err) {
+                         found = freeJob;
+--- a/drivers/modem/PdxPolicy90.h
++++ b/drivers/modem/PdxPolicy90.h
+@@ -1,4 +1,28 @@
+ #pragma once
++// nm-r84 b2: audit-fix runtime mask (MODEM bb fix84 <hex>). 0 => c136b/F3a-c4 behaviour byte-for-byte.
++#ifndef PDX_FIX84_DEFAULT
++#define PDX_FIX84_DEFAULT 0x3ffu
++#endif
++static uint32_t gFix84 = PDX_FIX84_DEFAULT;
++static unsigned g6c84[4];   // 0x6c seen / rejected by fix84 / last rejected len / last fail (why<<16|tag<<8|len)
++static inline bool pdxFix84(uint32_t b){return (__atomic_load_n(&gFix84,__ATOMIC_RELAXED)&b)!=0u;}
++static inline uint32_t pdxFix84Mask(){return __atomic_load_n(&gFix84,__ATOMIC_RELAXED);}
++static inline void pdxFix84Set(uint32_t m){__atomic_store_n(&gFix84,m&0x7ffu,__ATOMIC_RELAXED);}
++// 0x6c CONFIG_SIG_INFO2: optional TLVs only (tag >= 0x10), each 1..130 B, exact chain, total <= 256 B.
++// b2 used 0x10..0x3f and rejected 19/19 genuine 84 B requests on device (newer RATs use higher tags).
++static inline bool sig6c84(const uint8_t *p,unsigned n){
++    if(n>256u||(n&&!p)){__atomic_store_n(&g6c84[3],(1u<<16)|(n&0xffu),__ATOMIC_RELAXED);return false;}
++    unsigned o=0;
++    while(o<n){
++        if(n-o<3u){__atomic_store_n(&g6c84[3],(2u<<16)|((n-o)&0xffu),__ATOMIC_RELAXED);return false;}
++        const unsigned t=p[o],l=(unsigned)p[o+1]|((unsigned)p[o+2]<<8);
++        o+=3u;
++        const unsigned why=l>n-o?3u:(t<0x10u?4u:((l==0u||l>130u)?5u:0u));
++        if(why){__atomic_store_n(&g6c84[3],(why<<16)|(t<<8)|(l&0xffu),__ATOMIC_RELAXED);return false;}
++        o+=l;
++    }
++    return true;
++}
+ // Service policy at the SDU boundary. No guessed removals based on bit 7:
+ // optional Qualcomm TLVs may use it. Reject ambiguous or truncated encodings.
+ static bool shape90(const uint8_t *p,unsigned n){
+@@ -135,6 +159,174 @@
+     }
+     return true;
+ }
++// nm-r84 b4 (feat85): opt-in enablement (MODEM bb feat85 <hex>). 0 => b3 behaviour byte-for-byte.
++#define PDX_FEAT85_DEFAULT 0x0u
++static uint32_t gFeat85 = PDX_FEAT85_DEFAULT;
++// 0 nas33Ok 1 nas33Rej 2 cbOk 3 cbRej 4 catOk 5 catRej 6 lastMode33 7 lastFail(why<<16|tag<<8|svc) 8 lastNoNr 9 nrCancel
++static unsigned gF85[10];
++static inline bool pdxFeat85(uint32_t b){return (__atomic_load_n(&gFeat85,__ATOMIC_RELAXED)&b)!=0u;}
++static inline uint32_t pdxFeat85Mask(){return __atomic_load_n(&gFeat85,__ATOMIC_RELAXED);}
++static inline void pdxFeat85Set(uint32_t m){__atomic_store_n(&gFeat85,m&0x7u,__ATOMIC_RELAXED);}
++static inline void fail85(unsigned why,unsigned t,unsigned s){gF85[7]=(why<<16)|((t&0xffu)<<8)|(s&0xffu);}
++// Deny sampler: first 64 (reserve 16 for VOICE) distinct refused host (svc,msg,len) -> TLV ids/lengths; small values only for NAS/WMS/CAT. 0 PII.
++struct Deny85 {uint16_t s,m,n,hits;uint8_t nt,more,t[8];uint16_t l[8];uint32_t v[8];};
++static Deny85 gDeny85[64];
++static unsigned gDeny85N,gDeny85Over;
++static inline void deny85(unsigned s,unsigned m,const uint8_t *p,unsigned n){
++    for(unsigned i=0;i<gDeny85N;++i){Deny85 &e=gDeny85[i];if(e.s==s&&e.m==m&&e.n==n){if(e.hits<0xffffu)++e.hits;return;}}
++    if(gDeny85N>=64u||(s!=9&&gDeny85N>=48u)){++gDeny85Over;return;}
++    Deny85 &e=gDeny85[gDeny85N++];
++    e=Deny85{};e.s=(uint16_t)s;e.m=(uint16_t)m;e.n=(uint16_t)n;e.hits=1;
++    const bool val=(s==3u||s==5u||s==10u);
++    for(unsigned o=0;p&&n-o>=3u;){
++        const unsigned t=p[o],l=cbq_rd16(p+o+1);o+=3u;
++        if(l>n-o){e.more|=0x80u;break;}
++        if(e.nt<8u){
++            e.t[e.nt]=(uint8_t)t;e.l[e.nt]=(uint16_t)l;
++            if(val&&l&&l<=4u){uint32_t v=0;for(unsigned k=0;k<l;++k)v|=(uint32_t)p[o+k]<<(8u*k);e.v[e.nt]=v;}
++            ++e.nt;
++        }else if(e.more<0x7fu)++e.more;
++        o+=l;
++    }
++}
++static inline uint32_t le85(const uint8_t *v,unsigned l){uint32_t x=0;for(unsigned k=0;k<l&&k<4u;++k)x|=(uint32_t)v[k]<<(8u*k);return x;}
++// NAS 0x33: volatile selection only. mode_pref must keep LTE (0x10) and use only bits <= NR5G (0x40);
++// srv_domain keeps PS (1..3); no registration restriction; unknown TLVs refused.
++static bool nas33Req85(const uint8_t *p,unsigned n){
++    gF85[8]=0u;
++    if(!p||!n||n>64u||!shape90(p,n)){fail85(1u,0u,3u);return false;}
++    unsigned noNr=0u;
++    for(unsigned o=0;o<n;){
++        const unsigned t=p[o],l=cbq_rd16(p+o+1);const uint8_t *v=p+o+3u;o+=3u+l;
++        const uint32_t x=le85(v,l);
++        bool ok;
++        switch(t){
++        case 0x11u:ok=l==2u&&(x&0x10u)&&!(x&~0x7fu);if(ok){gF85[6]=x;noNr=(x&0x40u)?0u:1u;}break;
++        case 0x16u:ok=l==5u&&v[0]<=1u;break;
++        case 0x17u:ok=l==1u&&v[0]<=1u;break;
++        case 0x18u:ok=l==4u&&x>=1u&&x<=3u;break;
++        case 0x1eu:ok=l==4u&&x==0u;break;
++        case 0x20u:ok=l==4u&&x>=1u&&x<=2u;break;
++        case 0x22u:ok=l==4u&&x<=3u;break;
++        default:ok=false;break;
++        }
++        if(!ok){fail85(2u,t,3u);return false;}
++    }
++    gF85[8]=noNr;
++    return true;
++}
++// WMS cell broadcast (receive only). 3GPP/3GPP2 config entries are 5 B each.
++static bool wmsCb85(unsigned m,const uint8_t *p,unsigned n){
++    if(!p||!n||n>256u||!shape90(p,n))return false;
++    uint32_t l1=0;const uint8_t *v1=cbq_tlv(p,n,1u,&l1);
++    if(!v1||!l1||v1[0]>1u)return false;
++    if(m==0x3eu)return l1==1u&&n==4u;
++    if(m==0x3cu){
++        if(l1!=2u||v1[1]>1u)return false;
++        uint32_t l=0;const uint8_t *v=cbq_tlv(p,n,0x10u,&l);
++        if(v&&(l!=1u||v[0]>1u))return false;
++        return n==5u+(v?4u:0u);
++    }
++    if(m!=0x3du||l1!=1u)return false;
++    uint32_t l10=0,l11=0;
++    const uint8_t *a=cbq_tlv(p,n,0x10u,&l10),*b=cbq_tlv(p,n,0x11u,&l11);
++    if(a&&(l10<3u||a[0]>1u||l10!=3u+5u*cbq_rd16(a+1)))return false;
++    if(b&&(l11<3u||b[0]>1u||l11!=3u+5u*cbq_rd16(b+1)))return false;
++    return n==4u+(a?3u+l10:0u)+(b?3u+l11:0u);
++}
++// CAT (STK): event masks, service state, terminal response / envelope with exact inner length.
++static bool cat85(unsigned m,const uint8_t *p,unsigned n){
++    if(n>256u||(n&&!p)||!shape90(p,n))return false;
++    if(m==0x1eu||m==0x20u||m==0x2fu)return !n;
++    for(unsigned o=0;o<n;){
++        const unsigned t=p[o],l=cbq_rd16(p+o+1);const uint8_t *v=p+o+3u;o+=3u+l;
++        bool ok=false;
++        if(t==0x10u&&m!=0x01u&&m!=0x26u)ok=l==1u&&v[0]>=1u&&v[0]<=2u;   // slot
++        else switch(m){
++        case 0x01u:ok=((t==0x10u||t==0x11u||t==0x13u)&&l==4u)||(t==0x12u&&l==1u);break;
++        case 0x21u:ok=t==0x01u&&l>=6u&&l==6u+cbq_rd16(v+4);break;
++        case 0x22u:ok=t==0x01u&&l>=4u&&l==4u+cbq_rd16(v+2);break;
++        case 0x23u:ok=t==0x01u&&l==5u;break;
++        case 0x26u:ok=t>=0x10u&&t<=0x13u&&l==1u&&v[0]<=1u;break;
++        default:ok=false;break;
++        }
++        if(!ok)return false;
++    }
++    uint32_t l85=0;
++    return m==0x01u||m==0x23u||m==0x26u||((m==0x21u||m==0x22u)&&cbq_tlv(p,n,1u,&l85));
++}
++static bool feat85Permit(unsigned s,unsigned m,const uint8_t *p,unsigned n,bool wms128){
++    if(s==3u&&m==0x33u){
++        if(!pdxFeat85(1u))return false;
++        const bool ok=nas33Req85(p,n);++gF85[ok?0:1];return ok;
++    }
++    if(s==5u&&(m==0x3cu||m==0x3du||m==0x3eu)){
++        if(!pdxFeat85(2u)||!wms128)return false;
++        const bool ok=wmsCb85(m,p,n);if(!ok)fail85(4u,m,5u);++gF85[ok?2:3];return ok;
++    }
++    if(s==10u){
++        if(!pdxFeat85(4u))return false;
++        const bool ok=cat85(m,p,n);if(!ok)fail85(5u,m,10u);++gF85[ok?4:5];return ok;
++    }
++    return false;
++}
++
++// VOICE v02, allow only the supported subset. Bits 1 control, 2 reads, 4 USSD, 8 writes.
++static unsigned gVoice86, gPass86, gReject86;
++static unsigned mask86(){return __atomic_load_n(&gVoice86,__ATOMIC_RELAXED);}
++static bool digits86(const uint8_t *p,unsigned n){
++    if(!n)return false;
++    for(unsigned i=0;i<n;++i)if(p[i]<'0'||p[i]>'9')return false;
++    return true;
++}
++static bool voice86(unsigned mask,unsigned m,const uint8_t *p,unsigned n){
++    if(!mask||n>256u||(n&&!p)||!shape90(p,n))return false;
++    // Index 0 = mandatory tag 1, indices 1..4 = optional tags 10..13.
++    const uint8_t *v[5]={};
++    unsigned l[5]={},seen=0;
++    for(unsigned o=0;o<n;){
++        unsigned t=p[o],z=cbq_rd16(p+o+1);
++        if(!z||(t!=1&&(t<16||t>19)))return false;
++        unsigned i=t==1?0:t-15;
++        if(seen&(1u<<i))return false;
++        seen|=1u<<i;v[i]=p+o+3;l[i]=z;o+=3+z;
++    }
++    const unsigned a=v[0]?v[0][0]:0;
++    switch(m){
++    case 0x29:case 0x2a:
++        if(!(mask&1)||seen!=1||!a||a==255)return false;
++        if(m==0x2a)return l[0]==1;
++        return l[0]==2&&(digits86(v[0]+1,1)||v[0][1]=='*'||v[0][1]=='#');
++    case 0x31:
++        if(!(mask&1)||l[0]!=1||seen>3||!a||a>11||a==6||a==7)return false;
++        return (a==4||a==9)?(l[1]==1&&*v[1]&&*v[1]!=255):seen==1;
++    case 0x36:case 0x37:return (mask&2)&&!n;
++    case 0x34:case 0x35:case 0x38:
++        if(!(mask&2)||seen>7||(l[1]&&l[2])||l[1]>1||(l[2]&&l[2]!=4))return false;
++        if(m==0x34)return !v[0];
++        return l[0]==1&&(m==0x35?(a>=7&&a<=14):(a>=1&&a<=6));
++    case 0x33:{
++        if(!(mask&8)||l[0]!=2||a<1||a>4||l[1]>1)return false;
++        const unsigned r=v[0][1];
++        if(r>=7&&r<=14)return a<=2&&seen<=7&&l[2]==4&&digits86(v[2],4);
++        if(r>=15&&r<=17)return a<=2&&seen<=3;
++        if(!r||r>6||v[2]||(a==3&&!v[3]))return false;
++        if(v[4]&&(r!=3||a!=3||l[4]!=1||*v[4]<5||*v[4]>30||*v[4]%5))return false;
++        if(!v[3])return true;
++        unsigned skip=*v[3]=='+';
++        return (a==1||a==3)&&l[3]<=81&&digits86(v[3]+skip,l[3]-skip);
++    }
++    case 0x39:
++        if(!(mask&8)||seen!=1||l[0]!=13||a<7||a>14||!digits86(v[0]+1,12))return false;
++        for(unsigned i=5;i<9;++i)if(v[0][i]!=v[0][i+4])return false;
++        return true;
++    case 0x3a:case 0x3b:
++        return (mask&4)&&seen==1&&l[0]>=3&&l[0]<=184&&a>=1&&a<=3&&
++               v[0][1]==l[0]-2&&(a!=3||!(l[0]&1));
++    case 0x3c:return (mask&4)&&!n;
++    default:return false; // Never grants DIAL (20), reserved 30 or indication 32.
++    }
++}
+ static bool voiceReq130(unsigned m){
+     switch(m){
+     case 3:case 0x20:case 0x21:case 0x22:case 0x28:case 0x2f:
+@@ -171,7 +363,12 @@
+         case 0x1e:case 0x24:case 0x25:case 0x26:case 0x2b:case 0x31:case 0x34:case 0x39:
+         case 0x3b:case 0x40:case 0x41:case 0x49:case 0x4d:case 0x4f:case 0x69:case 0x73:
+         case 0x7d:case 0x89:case 0xac:case 0xe8:return !n;
+-        case 0x6c:return n<=256u; // QMI_NAS_CONFIG_SIG_INFO2 (setThresholds): volatile per-client thresholds, shape90+len checked, 0 NV/EFS write
++        case 0x6c:{
++            __atomic_fetch_add(&g6c84[0],1u,__ATOMIC_RELAXED);
++            const bool ok=pdxFix84(0x400u)?false:(pdxFix84(0x40u)?sig6c84(p,n):n<=256u);
++            if(!ok&&n<=256u){__atomic_fetch_add(&g6c84[1],1u,__ATOMIC_RELAXED);__atomic_store_n(&g6c84[2],n,__ATOMIC_RELAXED);}
++            return ok;
++        } // QMI_NAS_CONFIG_SIG_INFO2 (setThresholds): volatile per-client thresholds, shape90+len checked, 0 NV/EFS write
+         case 0x7c:return ims129&&!n;
+         default:return false;
+         }

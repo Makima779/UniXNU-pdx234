@@ -1,0 +1,76 @@
+--- nm-ssh-full-offline/tools/entry.c	2026-12-27 16:29:38.325840000 +0800
++++ nm-c12-ssh-triage/ssh-fix/tools/entry.c	2026-12-27 18:28:35.763457900 +0800
+@@ -22,6 +22,7 @@
+ #endif
+ #ifdef __APPLE__
+ #define OVERLAY "/private/var/ngpu/display-bin"
++#define VISIBLE "/usr/libexec"
+ #endif
+ #define BIN ROOT "/bin/"
+ static const char *links[]={
+@@ -35,12 +36,13 @@
+  const char *staged[]={"pdx-ssh-dropbear","pdx-ssh-sftp","pdx-diag-ssh"};
+  const char *names[]={"dropbearmulti","sftp-server","pdx-shbox"};
+  for(int i=0;i<3;i++){
+-  char src[1024];
++  char src[1024],dst[1024];
+   snprintf(src,sizeof src,"%s/%s",OVERLAY,staged[i]);
++  snprintf(dst,sizeof dst,"%s/%s",VISIBLE,staged[i]); /* the sandbox refuses process-exec under /private/var */
+   if(!lstat(names[i],&s)){
+-   if(!S_ISREG(s.st_mode)||s.st_uid||unlink(names[i]))return 10;
++   if((!S_ISREG(s.st_mode)&&!S_ISLNK(s.st_mode))||s.st_uid||unlink(names[i]))return 10;
+   }else if(errno!=ENOENT)return 11;
+-  if(!remove_all&&(lstat(src,&s)||!S_ISREG(s.st_mode)||s.st_uid||(s.st_mode&022)||link(src,names[i])))return 12;
++  if(!remove_all&&(lstat(src,&s)||!S_ISREG(s.st_mode)||s.st_uid||(s.st_mode&022)||symlink(dst,names[i])))return 12;
+  }
+ #endif
+  for(int i=0;links[i];i++){
+--- nm-ssh-full-offline/host/ssh_admin.py	2026-12-27 17:28:19.955392000 +0800
++++ nm-c12-ssh-triage/ssh-fix/host/ssh_admin.py	2026-12-27 18:28:35.763457900 +0800
+@@ -12,6 +12,7 @@
+ BASE = '/private/var/ngpu/ssh'
+ BIN = BASE+'/bin'
+ STAGE = '/private/var/ngpu/display-bin/'
++SEEN = '/usr/libexec/'
+ OFF = '/private/var/tmp/pdx_ssh_off'
+ LOCK = '/private/var/tmp/pdx_ssh_deploy.lock'
+ AUTH, HOST, WIFI, PID = [BASE+'/'+n for n in ('authorized_keys','host_ed25519.key','wifi_enable','pid')]
+@@ -180,7 +181,7 @@
+         if self.stat(BIN):
+             for n,v in self.ls(BIN).items():
+                 if n in LINKS:require(v['type']=='link' and v.get('target')==LINKS[n] and v['uid']==0,'Unexpected symlink: '+n)
+-                elif n in FILES:require(v['type']=='file' and v['uid']==0 and self.stat(BIN+'/'+n,True)['sha256']==self.img[n][1],'Unexpected file: '+n)
++                elif n in FILES:require(v['type']=='link' and v.get('target')==SEEN+FILES[n] and v['uid']==0,'Unexpected program link: '+n)
+                 else:raise Refusal('Unmanaged file in SSH bin; no removal')
+         require(set(self.ls(BASE))<={'bin','authorized_keys','host_ed25519.key','wifi_enable','pid','.pdx-ssh-managed'},
+                 'Unmanaged files under SSH root; no recursive deletion')
+@@ -228,7 +229,7 @@
+                     'Missing active record or slot: '+stage)
+         files=self.ls(BIN)
+         if set(files)!=set(FILES)|set(LINKS) or any(
+-                files[n]['ino']!=self.stat(STAGE+stage)['ino'] for n,stage in FILES.items()):
++                files[n].get('target')!=SEEN+stage for n,stage in FILES.items()):
+             self.run('links')
+         self.verify_links()
+ 
+@@ -237,8 +238,7 @@
+         require(set(files)==set(FILES)|set(LINKS),'Incomplete installation')
+         self.validate_tree()
+         for n,stage in FILES.items():
+-            b=files[n];s=self.stat(STAGE+stage)
+-            require(b['mode']=='0755' and b['ino']==s['ino'] and b['nlink']>=2,'Hard link missing: '+n)
++            require(files[n].get('target')==SEEN+stage and self.same_overlay(stage,self.img[n][1]),'Program link broken: '+n)
+ 
+     def uninstall(self):
+         rows,_=self.hotlist()
+--- nm-ssh-full-offline/host/deploy_via_27028.py	2026-12-27 17:26:46.397160100 +0800
++++ nm-c12-ssh-triage/ssh-fix/host/deploy_via_27028.py	2026-12-27 18:28:35.764457800 +0800
+@@ -20,7 +20,7 @@
+     for action in ('status','start','stop','restart','reregister','uninstall'):
+         group.add_argument('--'+action,action='store_const',dest='action',const=action)
+     p.set_defaults(action='install')
+-    p.add_argument('--hotctl',type=Path,default=TOP.parent/'nm-heal8-perf-hotd28/hotd32/host/hotctl.py')
++    p.add_argument('--hotctl',type=Path,default=TOP.parents[1]/'nm-heal8-perf-hotd28/hotd32/host/hotctl.py')
+     p.add_argument('--pubkey',type=Path,help='One public key (never the private half)')
+     p.add_argument('--wifi-enable',choices=(0,1),type=int)
+     p.add_argument('--owner-trusted',action='store_true',help='Only with these exact three hashes already in owner trust')

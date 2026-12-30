@@ -1,0 +1,88 @@
+--- a/bin/shot.py
++++ b/bin/shot.py
+@@ -4,10 +4,13 @@
+   python shot.py [--step 2] [--out ${PDX_RUNS_DIR}/nm-r34\\logs\\shot.png] [--grid]
+ 
+ 坐标：显示面 1096x2560；GESTURE/tap 用的触摸坐标系 1644x3840 = 像素 x1.5。
++--via auto（默认）：先走 27027 SHOT；回 "SHOT busy" 或 SHOT 不可用时改走 27028（pdx-hotd v3.2 的 SCREEN_SHOT）。
++--via 27027 保持旧行为；--via 27028 只用新通道。27028 失败时 auto 继续按旧方式重试 27027。
+ --grid 叠加每 200 触摸单位一条的网格线（标注在 PNG 文件名旁的 .txt 无需，线色按 x/y 交替），便于校准点按位置。
+ 直翻进行中会回 "SHOT busy"，自动重试（最多 --tries 次，每次间隔 0.3 s）。
+ """
+ import argparse
++import os
+ import struct
+ import sys
+ import time
+@@ -18,10 +21,34 @@
+ import bench  # noqa: E402
+ 
+ TOUCH_SCALE = 1.5
++VIAS = ("auto", "27027", "27028")
+ 
+ 
+-def grab(step=2, tries=20, timeout=20.0):
++def grab28(step=2, timeout=20.0):
++    """27028 截屏。密钥默认经 27027 读取；PDX_HOTD_TCP / PDX_HOTD_KEY_FILE 只供本地测试。"""
++    where = os.environ.get("PDX_HOTD28_HOST", r"${PDX_RUNS_DIR}\nm-heal8-perf-hotd28\hotd32\host")
++    if where not in sys.path:
++        sys.path.insert(0, where)
++    import hotlib
++    key = os.environ.get("PDX_HOTD_KEY_FILE")
++    w, h, st, data, hello = hotlib.Hotd(os.environ.get("PDX_HOTD_TCP"), key_file=key, auto_key=not key,
++                                        timeout=timeout).shot(step)
++    if "settled" not in hello:  # v3.2 以前的 hotd 会在 GPU 画完前取图
++        print("警告：手机上的 pdx-hotd 早于 v3.2，画面可能缺内容", file=sys.stderr)
++    elif not hello["settled"]:
++        print("警告：GPU 未按时画完，画面可能缺内容", file=sys.stderr)
++    if hello.get("blank"):
++        raise RuntimeError("27028 返回全黑：屏幕已息屏，或 pdx-hotd 缺 com.apple.QuartzCore.global-capture 权限")
++    return w, h, st, data
++
++
++def grab(step=2, tries=20, timeout=20.0, via="auto"):
++    if via not in VIAS:
++        raise ValueError("via")
++    if via == "27028":
++        return grab28(step, timeout)
+     last = ""
++    other = via == "auto"  # 27028 只试一次
+     for _ in range(tries):
+         s = bench.conn()
+         if not s:
+@@ -38,6 +65,12 @@
+         last = line.decode(errors="replace")
+         if not last.startswith("SHOT ok"):
+             s.close()
++            if other:
++                other = False
++                try:
++                    return grab28(step, timeout)
++                except Exception as e:  # noqa: BLE001 旧内核或旧 hotd：回到原来的行为
++                    print(f"27028 不可用：{e}", file=sys.stderr)
+             if last.startswith("SHOT busy"):
+                 time.sleep(0.3)
+                 continue
+@@ -89,8 +122,8 @@
+     Path(path).write_bytes(png)
+ 
+ 
+-def shoot(out, step=2, grid=False):
+-    w, h, st, data = grab(step)
++def shoot(out, step=2, grid=False, via="auto"):
++    w, h, st, data = grab(step, via=via)
+     # 网格：每 200 触摸单位 = 200/1.5 显示像素 / step
+     grid_px = max(1, round(200 / TOUCH_SCALE / st)) if grid else None
+     write_png(out, w, h, to_rgb_rows(w, h, data, grid_px))
+@@ -102,9 +135,10 @@
+     ap.add_argument("--step", type=int, default=2)
+     ap.add_argument("--out", default=r"${PDX_RUNS_DIR}\nm-r34\logs\shot.png")
+     ap.add_argument("--grid", action="store_true")
++    ap.add_argument("--via", choices=VIAS, default="auto")
+     a = ap.parse_args()
+     t = time.time()
+-    w, h, st = shoot(a.out, a.step, a.grid)
++    w, h, st = shoot(a.out, a.step, a.grid, a.via)
+     print(f"{a.out} {w}x{h} step={st} {time.time() - t:.1f}s（触摸坐标 = 像素 × {TOUCH_SCALE * st:g}）")
+ 
+ 

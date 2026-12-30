@@ -1,0 +1,1118 @@
+diff --git a/pdxcam-user/Fast.inc b/pdxcam-user/Fast.inc
+index 9e6c0cc..7ddc731 100755
+--- a/pdxcam-user/Fast.inc
++++ b/pdxcam-user/Fast.inc
+@@ -28,6 +28,22 @@ static uint32_t pdx_jpeg_codec(id obj,SEL s){
+  const uint32_t c=pdx_codec_orig(obj,s),t=pdx_file_orig(obj,sel_registerName("outputFileType"));
+  return pdx_wants_jpeg(obj,t,c)?chooseCodec(c,t,true,false):c;
+ }
++// 24A446 BWPhotoEncoderController +0x94 reads vtCompressionProperties,
++// then Quality. Leave HEIF, special captures and metadata dictionaries alone.
++static NSDictionary *(*pdx_vt_orig)(id,SEL);
++static NSDictionary *pdx_quality(id obj,SEL cmd){
++ NSDictionary *base=pdx_vt_orig(obj,cmd);
++ if(([PdxCamSensorFeed options]&(1u<<23)) ||
++    (base&&![base isKindOfClass:[NSDictionary class]]))return base;
++ const auto codec=pdx_codec_orig(obj,sel_registerName("outputFormat"));
++ const auto type=pdx_file_orig(obj,sel_registerName("outputFileType"));
++ if(codec==0x6a706567u){
++  for(SEL g:pdx_special)if(((uint32_t(*)(id,SEL))objc_msgSend)(obj,g))return base;
++ }else if(!pdx_wants_jpeg(obj,type,codec))return base;
++ NSMutableDictionary *copy=base?[base mutableCopy]:[NSMutableDictionary dictionary];
++ copy[@"Quality"]=@(0.92f);
++ return [copy copy];
++}
+ static void pdx_fast_photo_install(){
+  const char *mode=getenv("PDX_CAM_PHOTO");
+  pdx_jpeg_always=mode&&!strcmp(mode,"jpeg");
+@@ -53,5 +69,13 @@ static void pdx_fast_photo_install(){
+  pdx_codec_orig=reinterpret_cast<decltype(pdx_codec_orig)>(method_getImplementation(codec));   // both before either swap
+  method_setImplementation(codec,reinterpret_cast<IMP>(pdx_jpeg_codec));
+  method_setImplementation(m,reinterpret_cast<IMP>(pdx_jpeg));
+- os_log_error(pdx_cam_fig_log(),"c32: photo switch ready always=%d",(int)pdx_jpeg_always);
++ Method quality=class_getInstanceMethod(settings,sel_registerName("vtCompressionProperties"));
++ if(quality&&method_getNumberOfArguments(quality)==2){
++  method_getReturnType(quality,ty,sizeof ty);
++  if(ty[0]=='@'){
++   pdx_vt_orig=reinterpret_cast<decltype(pdx_vt_orig)>(method_getImplementation(quality));
++   method_setImplementation(quality,reinterpret_cast<IMP>(pdx_quality));
++  }
++ }
++ os_log_error(pdx_cam_fig_log(),"v35: photo switch always=%d quality=%d",(int)pdx_jpeg_always,pdx_vt_orig!=nullptr);
+ }
+diff --git a/pdxcam-user/PdxCamFeedCore.h b/pdxcam-user/PdxCamFeedCore.h
+index 480ed21..9c5f51b 100755
+--- a/pdxcam-user/PdxCamFeedCore.h
++++ b/pdxcam-user/PdxCamFeedCore.h
+@@ -34,6 +34,7 @@ typedef struct PdxFeed {
+     int32_t  last_rc;
+     uint64_t pictures;
+     uint32_t options;           /* c31: status.flip >> 8, as of the last frame given back; bit 0 JPEG photos */
++    uint32_t ev_ok, ev_want, ev_word;   /* v36: the kernel has the exposure bias; wish + 1 of the next TAKE, 0 none; what came with the last frame */
+ } PdxFeed;
+ 
+ static inline void pdx_feed_init(PdxFeed *f, const PdxFeedOps *ops) { memset(f, 0, sizeof(*f)); f->ops = *ops; }
+@@ -88,15 +89,19 @@ static inline int pdx_feed_pull(PdxFeed *f, uint32_t wait_ms) {
+         if(s.lens!=(f->route&3u)||s.cleanup||s.stuck)return pdx_feed_fail(f,-5);
+         f->on = 1u;
+         f->options = s.flip >> 8;
++        f->ev_ok = (f->route & 3u) == PDX_MAIN888 && (s.flip & PDX_LIVE_HAS_EV);
++        f->ev_word = 0u;
+         f->sequence = 0u;
+     }
+     PdxCamLiveFrame p;
+-    const uint64_t wait = wait_ms;
++    const uint64_t wait = wait_ms | (uint64_t)(f->ev_ok && f->ev_want <= PDX_LIVE_EV_STEPS + 1u ? f->ev_want : 0u) << 16;
+     memset(&p, 0, sizeof(p));
+     int rc = f->ops.call(f->ops.ctx, PDX_CAM_LIVE_TAKE, &wait, 1u, &p, sizeof(p));
+     if (rc == 0) rc = p.rc;
+     if (rc == PDX_FEED_AGAIN) return PDX_FEED_NONE;
+     if (rc != 0) return pdx_feed_fail(f, rc);
++    f->ev_word = f->ev_ok ? p.mean >> 16 : 0u;
++    p.mean &= 0xffffu;                          /* nobody behind this sees the upper half */
+     const int ok = pdx_feed_frame_ok(f, &p);
+     if (ok) f->ops.picture(f->ops.ctx, &p, f->memory + p.offset);
+     PdxCamLiveStatus s;
+diff --git a/pdxcam-user/PdxCamLiveAbi.h b/pdxcam-user/PdxCamLiveAbi.h
+index eab10cc..6cc6850 100755
+--- a/pdxcam-user/PdxCamLiveAbi.h
++++ b/pdxcam-user/PdxCamLiveAbi.h
+@@ -28,6 +28,15 @@ typedef struct {
+ } WireReply;
+ #define PDX_CAM_LIVE_MEMORY      0u /* the only memory type: all buffers, read only */
+ #define PDX_CAM_LIVE_MAX_WAIT_MS 100u
++/* v36: bounded negative exposure bias of the main camera. PDX_LIVE_HAS_EV in status.flip says that the kernel knows it; an older one never sets the
++ * bit and refuses a TAKE with anything above the wait. Then every TAKE carries the wish, so it ends with the session or with the first TAKE without:
++ *   TAKE scalar 0 = wait ms | (quarter stops below the metered exposure + 1) << 16; 0 there: no wish, frames as before.
++ * While a wish or a rest of one is in force, frame.mean holds above its low 16 bits
++ *   bits 0-10  metered / applied exposure, 8.8: what really is in the sensor's registers, limits included
++ *   bit  11    settled: every row of this frame was exposed so. Clear: still old or already new, the picture has to tell. */
++#define PDX_LIVE_HAS_EV      0x80u
++#define PDX_LIVE_EV_STEPS    8u         /* -2 EV */
++#define PDX_LIVE_EV_SETTLED  0x800u
+ 
+ enum { PDX_CAM_LIVE_OFF = 0, PDX_CAM_LIVE_STARTING, PDX_CAM_LIVE_RUNNING, PDX_CAM_LIVE_STOPPING };
+ 
+diff --git a/pdxcam-user/PdxCamSensorFeed.mm b/pdxcam-user/PdxCamSensorFeed.mm
+index f26531d..fe00c58 100755
+--- a/pdxcam-user/PdxCamSensorFeed.mm
++++ b/pdxcam-user/PdxCamSensorFeed.mm
+@@ -13,6 +13,7 @@
+ #define restrict __restrict
+ #include "PdxCamRaw10.h"
+ #include "PdxGpuWhite.h"
++#include "V36Ev.h"
+ 
+ static const size_t kStrips = 8;
+ 
+@@ -40,6 +41,8 @@ static const uint32_t kFineWidth = 2688u;       // c38: zoomed in this far the 1
+ static LensGate gate;
+ static __weak PdxCamSensorFeed *selected;
+ @implementation PdxCamSensorFeed {
++    V35Meter _meter;
++    V36Ev _ev;
+     uint64_t _token;
+     PdxFeed         _feed;              // pull's queue only
+     io_connect_t    _port;
+@@ -116,6 +119,7 @@ static void feed_picture(void *ctx, const PdxCamLiveFrame *f, const uint8_t *raw
+     return 0;
+ }
+ - (void)_close {
++    _ev={};_feed.ev_want=0;
+     wireClear();
+     if (_map) IOConnectUnmapMemory64(_port, PDX_CAM_LIVE_MEMORY, mach_task_self(), _map);
+     if (_port) IOServiceClose(_port);
+@@ -166,13 +170,24 @@ static void feed_picture(void *ctx, const PdxCamLiveFrame *f, const uint8_t *raw
+             _guess.r += a * (r - _guess.r); _guess.b += a * (b - _guess.b); _guess.g = 1.0f; _guess.valid = 1u;
+         }
+         const PdxRawBalance *const grey = _balance.valid ? &_balance : &_guess;
++        // Former scalar bit selects legacy photo processing for same-scene A/B.
++        const bool modern=pdx_isp_hdr(options)&&!(options&(1u<<23));
++        float recover=0;
+         if((_feed.route&3u)==Main888){
+-            _boost=pdx_raw_boost(_boost,f->mean);
+-            pdx_raw_tables_boost(&_tables,f->black,grey,_boost);
++            // PDX_CAM_EV=0 turns the bias off for good; CAMHW ISP 3 1 1 for as long as it is set.
++            static const bool allowed=[]{const char *s=getenv("PDX_CAM_EV");return !s||strcmp(s,"0");}();
++            const bool on=allowed&&_slot&&modern&&_feed.ev_ok;
++            const unsigned want=v35Meter(image,_meter);
++            recover=_ev.step(_meter,_feed.ev_word,on,pdxFocusRead(false)==0||[PdxCamGpu taking]);
++            _feed.ev_want=on?_ev.want+1u:0u;
++            if(!(_generation%60))os_log_error(feed_log(),"v36 clip_bp=%u near=%u hot=%u request=%u ev_ok=%u want_x100=%u applied_ev_x100=%u settled=%d recover_x100=%u",
++                _meter.clip_ratio,_meter.near,_meter.hot,want,_feed.ev_ok,_ev.want*25u,v36AppliedX100(_feed.ev_word),(_feed.ev_word&PDX_LIVE_EV_SETTLED)!=0,unsigned(recover*100));
++            _boost=pdx_raw_boost(_boost,recover>1?uint32_t(f->mean*recover+.5f):f->mean);
++            pdx_raw_tables_boost(&_tables,f->black,grey,v36Exposure(_boost,recover));
+         }else pdx_raw_tables(&_tables, f->black, grey);
+         if (_slot) {
+             const PdxGpuPicture g = {_feed.route & 3u, f->width, f->height, f->stride, f->black, f->mean, f->flip, (_feed.route & 3u) == Main888 ? _boost : 1.0f,
+-                                     {_balance.r, _balance.g, _balance.b}, _balance.valid != 0u, balanced, {dark[0], dark[1], dark[2]}, cells};
++                                     {_balance.r, _balance.g, _balance.b}, _balance.valid != 0u, balanced, {dark[0], dark[1], dark[2]}, cells, modern, recover, _ev.moving!=0};
+             [gpu picture:&g in:_slot options:options];
+         }
+         ++_generation;
+diff --git b/pdxcam-user/V35Meter.h b/pdxcam-user/V35Meter.h
+new file mode 100644
+index 0000000..1ceb021
+--- /dev/null
++++ b/pdxcam-user/V35Meter.h
+@@ -0,0 +1,65 @@
++#pragma once
++#include "PdxCamRaw10.h"
++// Every tile samples 16 Bayer cells. Clip is any channel at the ADC ceiling,
++// luma is a green-weighted RAW proxy. Ratios in parts per ten thousand.
++struct V35Meter {
++    uint8_t hist[256][16],clip[256];
++    uint16_t sum[256];
++    unsigned clip_ratio,hot,bright,dark,mean;
++    unsigned near;      // v36: cells that would clip a quarter stop up, per ten thousand
++};
++inline unsigned v35Meter(const PdxRawImage &im,V35Meter &m) {
++    m={};
++    if(!im.raw||im.width<128||im.height<128||im.width>4224||im.height>3024||
++       (im.width&3)||im.stride<im.width/4*5||im.black>512)return 0;
++    unsigned clipped=0,total=0,close=0;
++    const unsigned nearly=im.black+(1016-im.black)*215/256;
++    for(unsigned y=0;y<64;y++)for(unsigned x=0;x<64;x++){
++        unsigned i=((2*x+1)*im.width/128)&~1u,j=((2*y+1)*im.height/128)&~1u;
++        unsigned a=pdx_raw_pixel(&im,i,j),b=pdx_raw_pixel(&im,i+1,j);
++        unsigned c=pdx_raw_pixel(&im,i,j+1),d=pdx_raw_pixel(&im,i+1,j+1);
++        unsigned k=(y/4)*16+x/4,l=(a+b+c+d+2)/4;
++        ++m.hist[k][l/64]; unsigned dn=l>im.black?l-im.black:0;
++        total+=dn;m.sum[k]+=dn;
++        close+=a>=nearly||b>=nearly||c>=nearly||d>=nearly;
++        if(a>=1016||b>=1016||c>=1016||d>=1016){++m.clip[k];++clipped;}
++    }
++    for(unsigned k=0;k<256;k++){
++        const uint8_t *h=m.hist[k];
++        m.hot+=m.clip[k]>=4;
++        m.bright+=h[12]+h[13]+h[14]+h[15]>=3;
++        m.dark+=h[0]+h[1]+h[2]+h[3]>=8;
++    }
++    m.near=(close*10000+2048)/4096;
++    m.mean=total/4096;m.clip_ratio=(clipped*10000+2048)/4096;
++    if(m.mean<75||m.dark<16||m.hot<2||m.clip_ratio<120)return 0;
++    return m.clip_ratio>=600?2:1;
++}
++// Live v2 has no exposure setter or line/gain readback. This is a request,
++// never a claim of applied EV. Qualify only an observed drop with persistent
++// highlights and six stable frames. Do not attenuate already clipped pixels.
++struct V35Watch {
++    unsigned reference,ev,age,last,stable;
++    uint8_t clean[256];
++    float step(const V35Meter &m,unsigned want){
++        if(!ev&&want){
++            ev=want;
++            for(unsigned k=0;k<256;k++){
++                clean[k]=!m.clip[k]&&m.sum[k]>=16*48;
++                if(clean[k])reference+=m.sum[k];
++            }
++        }
++        if(!ev)return 0;
++        unsigned now=0;
++        for(unsigned k=0;k<256;k++)if(clean[k])now+=m.sum[k];
++        if(++age>45||!m.bright||m.mean<32||!now||!reference){*this={};return 0;}
++        if(now*10>reference*6||now*5<reference||m.clip_ratio>100||
++           now*10>last*11||last*10>now*11)stable=0;
++        else ++stable;
++        last=now;
++        if(stable<5)return 0;
++        stable=5;
++        age=0;
++        return float(reference)/float(now);
++    }
++};
+diff --git b/pdxcam-user/V36Ev.h b/pdxcam-user/V36Ev.h
+new file mode 100644
+index 0000000..7bd6949
+--- /dev/null
++++ b/pdxcam-user/V36Ev.h
+@@ -0,0 +1,70 @@
++#pragma once
++// v36: closes the loop V35Watch could only watch. The kernel (PdxCamLiveAbi.h, PDX_LIVE_HAS_EV) takes quarter stops off the metered exposure of the main
++// camera and says with every frame how much really is off. Nothing here is guessed from the picture except which side of a change a frame is on.
++#include "PdxCamLiveAbi.h"
++#include "V35Meter.h"
++#include "V36Exposure.h"
++#include <algorithm>
++#include <cmath>
++inline unsigned v36AppliedX100(uint32_t word){          // applied_ev_x100: how far below the meter, 0..200
++    const unsigned r=word&0x7ffu;
++    return r>256u?unsigned(std::lround(100.0*std::log2(r/256.0))):0u;
++}
++struct V36Ev {
++    static constexpr unsigned kEngage=120,kDone=40,kFree=20;    // clipped cells per ten thousand: start, stop going down, expected after a step back
++    static constexpr unsigned kCalm=90,kCalmMost=1440,kStuck=16,kFreeze=150;
++    unsigned want=0;                    // quarter stops, the wish of the next TAKE
++    float gain=0;                       // of the last frame: 0 nothing taken off
++    unsigned hot=0,calm=0,wait=kCalm,since=1u<<20,stuck=0,frozen=0,moving=0,top=PDX_LIVE_EV_STEPS;
++    float settledGain=1;
++    uint16_t sum[256]={};uint8_t clean[256]={};
++    // on: the ISP that can use it is selected and the kernel has it. freeze: a lens is searching or a picture is being taken.
++    float step(const V35Meter &m,uint32_t word,bool on,bool freeze){
++        const bool known=(word&0x7ffu)>=256u,settled=!known||(word&PDX_LIVE_EV_SETTLED);
++        const float now=known?float(word&0x7ffu)/256.f:1.f;
++        if(!known&&!on){*this={};return 0;}
++        const float is=settled?now:_side(m,now);
++        if(settled){
++            settledGain=now;moving=0;
++            for(unsigned k=0;k<256;k++){clean[k]=!m.clip[k]&&m.sum[k]>=16*24;sum[k]=m.sum[k];}
++        }else ++moving;
++        gain=is>1.004f?is:0.f;
++        if(!on){want=0;hot=calm=0;return gain;}
++        if(since<1u<<20)++since;
++        frozen=freeze?std::min(frozen+1,kFreeze+1):0;
++        if(!settled||(frozen&&frozen<=kFreeze)){if(!settled)hot=calm=0;return gain;}
++        const unsigned applied=v36AppliedX100(word);
++        if(applied+12<want*25){                         // the kernel is on its way, or at a limit of the sensor
++            if(++stuck<kStuck)return gain;
++            top=want=(applied+12)/25;                   // no more to be had in this light
++        }
++        stuck=0;
++        const bool scene=want||(m.mean>=20&&m.dark>=16&&m.hot>=2);     // first request only for a scene that has both ends; how dark the rest is no longer matters: what is taken off is known and put back
++        const bool over=m.clip_ratio>=(want?kDone+1:kEngage);
++        if(scene&&over&&want<top){
++            calm=0;
++            if(++hot>=(want?2u:6u)){
++                hot=0;
++                if(since<240)wait=std::min(wait*4,kCalmMost);           // had only just been given back: next time later
++                want=std::min(top,want+(m.clip_ratio>=600?2u:1u));
++            }
++            return gain;
++        }
++        hot=0;
++        // Cells that would clip a quarter stop up. Only then, and only after a while, a quarter stop comes back.
++        const bool room=want&&m.clip_ratio<=kDone&&m.near<=kFree;
++        calm=room?calm+1:0;
++        if(calm>=wait){calm=0;--want;since=0;top=PDX_LIVE_EV_STEPS;}
++        if(!want&&since>1800)wait=kCalm;
++        return gain;
++    }
++private:
++    // Between a write and the settled mark a frame may still be old. Tiles that were clean before tell: nearer to no change, or to the change.
++    float _side(const V35Meter &m,float now)const{
++        if(moving>=3)return now;
++        unsigned a=0,b=0;
++        for(unsigned k=0;k<256;k++)if(clean[k]&&!m.clip[k]){a+=sum[k];b+=m.sum[k];}
++        const float change=settledGain/now-1.f,seen=a>4096?float(b)/float(a)-1.f:change;
++        return std::abs(seen)<std::abs(change)*.5f||(seen>0)!=(change>0)?settledGain:now;
++    }
++};
+diff --git b/pdxcam-user/V36Exposure.h b/pdxcam-user/V36Exposure.h
+new file mode 100644
+index 0000000..97c247c
+--- /dev/null
++++ b/pdxcam-user/V36Exposure.h
+@@ -0,0 +1,6 @@
++#pragma once
++#include <algorithm>
++// What the picture is multiplied by. boost: pdx_raw_boost() of the mean as metered, that is with the bias put back.
++inline float v36Exposure(float boost,float recover){
++    return std::clamp((boost>=1.f?boost:1.f)*(recover>1.f?recover:1.f),1.f,8.f);
++}
+diff --git a/pdxcam-user/gpu/PdxCamGpu.h b/pdxcam-user/gpu/PdxCamGpu.h
+index 93f05bc..d545fb9 100755
+--- a/pdxcam-user/gpu/PdxCamGpu.h
++++ b/pdxcam-user/gpu/PdxCamGpu.h
+@@ -17,6 +17,9 @@ typedef struct PdxGpuPicture {      /* what the sensor gave */
+     float white[3];                 /* c38: r, g, b of the CPU converter for the same picture */
+     BOOL whiteValid, whiteFresh;    /* measured at all; measured in this very picture */
+     float dark[3]; uint32_t darkCells;  /* c38: pdx_raw_dark(); 0 cells: not looked at */
++    bool modern;
++    float recover;                    // v36: times the kernel exposed this frame below its meter, 0 not at all
++    bool moving;                      // v36: its exposure is on the way somewhere
+ } PdxGpuPicture;
+ typedef struct PdxGpuOut {          /* a locked 420 surface */
+     uint8_t *y, *uv;
+@@ -29,6 +32,8 @@ typedef struct PdxGpuOut {          /* a locked 420 surface */
+ @interface PdxCamGpu : NSObject
+ + (instancetype)shared;
+ - (uint64_t)streamEpoch;
++// v36: a photo waits for its burst or copies it. The exposure must not start to move now.
+++ (BOOL)taking;
+ - (BOOL)takePhoto:(const PdxGpuOut *)target hdr:(BOOL)hdr zoom:(float)zoom;
+ /* The first call starts the shader compiler in the background. YES once the pipelines are there and nothing has failed. */
+ - (BOOL)readyFor:(uint32_t)options;
+diff --git a/pdxcam-user/gpu/PdxCamGpu.mm b/pdxcam-user/gpu/PdxCamGpu.mm
+index d69842e..a6828a6 100755
+--- a/pdxcam-user/gpu/PdxCamGpu.mm
++++ b/pdxcam-user/gpu/PdxCamGpu.mm
+@@ -13,6 +13,7 @@
+ #include <unistd.h>
+ #include "Config.h"
+ #include "Quad.metal"
++#include "../V36Exposure.h"
+ #include "Source.inc"       // metalShared, metalIsp, metalMerge, metalCooperative
+ #define restrict __restrict
+ #include "PdxCamRaw10.h"
+@@ -24,15 +25,17 @@
+ static std::atomic<unsigned> v3Style{0};
+ static std::atomic<bool> v3Ldc{true};
+ static V3Once v3Warm;
++static std::atomic<bool> v36Taking{false};
+ 
+ typedef id<MTLBuffer> Buf;
+ typedef NSDictionary<NSString *, id<MTLComputePipelineState>> Pipes;
+ struct FitArgs {int dw, dh, ss, ds;};
++#include "V36Night.h"
+ #ifndef PDX_PHOTO_FRAMES
+ #define PDX_PHOTO_FRAMES 6
+ #endif
+-static const NSUInteger kBurst = PDX_PHOTO_FRAMES, kSlots = kBurst+2;
+-static_assert(kBurst>=6 && kBurst<=8);
++static const NSUInteger kBurst = PDX_PHOTO_FRAMES, kMost = std::max<NSUInteger>(kBurst,kV36Most), kSlots = kMost+2;
++static_assert(kBurst>=6 && kMost<=8);
+ static const uint64_t kLiveWait = 700, kBurstWait = 2500, kWarmWait = 60000, kMergeLimit = 8000;      // ms
+ static const uint64_t kCompileWait = 6000;                    // c38: ms a photo waits for the merge to be compiled
+ static const uint32_t kFineWidth = 2304;                      // c38: zoomed in this far the 12 MP picture itself is developed: 4 MP, about 20 ms
+@@ -198,7 +201,8 @@ static int blocks(int n) {return (n + 7) / 8;}
+     pthread_mutex_t _drawing;                   // _work and its caches; taken before _lock
+     NSMutableArray<Buf> *_slots;
+     NSMutableArray<Buf> *_ring;                 // oldest first; the last one is the newest picture
+-    uint32_t _means[kBurst];
++    uint32_t _means[kMost];
++    NSUInteger _burst;                          // v36: pictures a photo takes, kBurst or, in the dark, kMost; 0 before the first picture
+     size_t _slotBytes;
+     PdxGpuPicture _now;
+     uint32_t _options;
+@@ -327,6 +331,7 @@ static int blocks(int n) {return (n + 7) / 8;}
+                  merged?"merged":ok?"single":"refused",hdr,int(100*zoom),(now_us()-from)/1000u,footprint_mb(),t[0],t[1],t[2],t[3],t[4],now_us()/1000u);
+     return ok;
+ }
+++ (BOOL)taking {return v36Taking.load(std::memory_order_relaxed);}
+ - (uint64_t)streamEpoch {
+     pthread_mutex_lock(&_lock);const uint64_t value=_epoch;pthread_mutex_unlock(&_lock);
+     return value;
+@@ -336,7 +341,7 @@ static int blocks(int n) {return (n + 7) / 8;}
+     pthread_mutex_lock(&_lock);
+     if (_slotBytes != bytes) {++_epoch;if(_bursting)_copied=YES;[_slots removeAllObjects]; [_ring removeAllObjects]; _slotBytes = bytes;}
+     // Until the copy retires keep the snapshot frozen. Afterwards retain one moving preview frame.
+-    const NSUInteger keep = !_copied && pdx_isp_hdr(options) ? kBurst : 1u;
++    const NSUInteger keep = !_copied && pdx_isp_hdr(options) ? std::max(kBurst,_burst) : 1u;
+     if (!_bursting||_copied) while (_ring.count > keep) [_ring removeObjectAtIndex:0];
+     for (Buf b in _slots) if (b != _held && [_ring indexOfObjectIdenticalTo:b] == NSNotFound) {free = b; break;}
+     if (!free && !_dead && (!_copied||v3Room(bytes)) && _slots.count < (keep == 1u ? (_held ? 4u : 3u) : kSlots)) {
+@@ -372,12 +377,13 @@ static int blocks(int n) {return (n + 7) / 8;}
+     _white.sigmaDark += c * (w.sigmaDark - _white.sigmaDark);
+     _white.sigmaMid = _white.sigmaMid > 0 ? _white.sigmaMid + c * (w.sigmaMid - _white.sigmaMid) : w.sigmaMid;
+     _whiteKnown = YES;
+-    const NSUInteger keep = !_copied && pdx_isp_hdr(options) ? kBurst : 1u;
+-    if (_bursting && !_copied && _ring.count == kBurst + 1u) [_ring removeLastObject];
++    if (!_bursting) _burst = p->modern ? std::max<NSUInteger>(kBurst,v36Frames(unsigned(_burst),_white.sigmaDark)) : kBurst;
++    const NSUInteger keep = !_copied && pdx_isp_hdr(options) ? _burst : 1u;
++    if (_bursting && !_copied && _ring.count == _burst + 1u) [_ring removeLastObject];
+     [_ring addObject:slot];
+     if (!_bursting||_copied) while (_ring.count > keep) [_ring removeObjectAtIndex:0];
+-    memmove(_means, _means + 1, sizeof _means - sizeof *_means);    // of the last six pictures, whatever the ring holds
+-    _means[kBurst - 1u] = p->mean;
++    memmove(_means, _means + 1, sizeof _means - sizeof *_means);    // of the last pictures, whatever the ring holds
++    _means[kMost - 1u] = p->mean;
+     _now = *p; _options = options; ++_generation;
+     pthread_mutex_unlock(&_lock);
+ }
+@@ -396,7 +402,7 @@ static void pdx_noise(Params *p, const White &w, float k) {
+ static Params params_for(const PdxGpuPicture &n, const PdxGpuOut *o, BOOL p3, BOOL binned, const PdxRegion &r) {
+     Params p = config(*lens_of(n.lens), static_cast<int>(n.width), static_cast<int>(n.height), static_cast<int>(n.stride));
+     p.black = static_cast<float>(n.black);
+-    p.exposure = n.boost >= 1.f ? n.boost : 1.f;
++    p.exposure = v36Exposure(n.boost, n.recover);
+     p.full = o->full; p.p3 = p3;
+     if (!o->bt709) {p.kr = .299f; p.kb = .114f;}
+     const int half = binned ? 1 : 0;
+@@ -508,6 +514,7 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+     const int rc = finish(cb, wait, gpu);
+     return rc ? rc : *static_cast<volatile const int *>(mark.contents) == p.mark ? 0 : 5;
+ }
++#include "V36Photo.h"
+ #include "V3Photo.inc"
+ // The driver compiles a kernel again for its group size at the first dispatch (1 to 2 s each). Have that done here and not in the first photo.
+ - (BOOL)_warm:(Pipes *)ps {
+@@ -553,12 +560,19 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+     const PdxRegion r=pdx_region(n.width,n.height,1.f);
+     Params p=params_for(n,o,p3,NO,r);
+     p.count=int(frames.count);
+-    if(!validParams(p)||p.count!=int(kBurst)||!v3ValidOutput(o))return NO;
++    // v36: the merge tells noise from movement by this model, and it had been that of a clean picture at any gain.
++    if(n.modern)v36BurstNoise(p,w);
++    if(!validParams(p)||p.count<int(kBurst)||!v3ValidOutput(o))return NO;
+     const NSUInteger bytes=NSUInteger(p.stride)*p.h,pixels=NSUInteger(p.w)*p.h;
+     for(Buf b in frames)if(b.length!=bytes)return NO;
+     const bool sr=v3Zoom(n.lens,zoom);
+-    const auto plan=v3Budget(p.w,p.h,p.stride,p.count,sr,o->width,o->height);
+-    if(plan.peak>650000000ULL||!v3Need("copy",plan.copy))return NO;
++    auto plan=v3Budget(p.w,p.h,p.stride,p.count,sr,o->width,o->height);
++    // v36: the two extra pictures of a dark scene are dropped again where the process has no room for them.
++    while(frames.count>kBurst&&!v36Fits(uint64_t(footprint_mb())*1048576,plan,p.count)){
++        [frames removeObjectAtIndex:0];p.count=int(frames.count);
++        plan=v3Budget(p.w,p.h,p.stride,p.count,sr,o->width,o->height);
++    }
++    if(plan.peak>=kV3PeakMB*1048576||!v3Need("copy",plan.copy))return NO;
+     auto alloc=[&](NSUInteger size){return [_gpu newBufferWithLength:size options:MTLResourceStorageModePrivate];};
+     auto valid=[&](){
+         pthread_mutex_lock(&_lock);
+@@ -637,6 +651,7 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+             Buf roi=[_gpu newBufferWithBytes:&window length:sizeof window options:MTLResourceStorageModeShared];
+             if(!gate||!roi)return NO;
+             float mesh[884];v3Calibrate(p,n.lens,w,mesh);
++            if(n.modern){v36BurstNoise(p,w);p.hdr=3;}
+             @autoreleasepool {
+                 if(!execute(@"v3Back",@[gray,ref,offsets,gate,roi],bw,bh*p.count))return NO;
+             }
+@@ -663,9 +678,11 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+         scatter=nil;
+     }
+     p.level=0;p.hdr=1;p.src=1;
++    if(n.modern)os_log_error(gpu_log(),"v36: burst noise read=%d shot=%d (x1000) exposure=%d%%",int(p.readVar*1000),int(p.shot*1000),int(p.exposure*100));
+     if(fused){
+         White m;measure(nullptr,p,&m,static_cast<const float *>(fused.contents),{0,0});
+         w.black=64.f;w.sigmaDark=m.sigmaDark;w.sigmaMid=m.sigmaMid;
++        if(n.modern)v36Merged(w);
+     }
+     if(!valid())return NO;
+     os_log_error(gpu_log(),"isp3: burst n=%d sr=%d pieces=%d gpu=%d longest=%d ms copy=%u align=%u developedFrom=%u MiB",
+@@ -674,19 +691,28 @@ static int step(id<MTLCommandBuffer> cb, Pipes *ps, Params p, Buf after, Buf mar
+     // sampleDN reads fused only for hdr=1. The unused raw slot aliases it.
+     return [self _photo:p frame:n white:w raw:&fused fused:fused!=nil sr:guide photo:ps into:o];
+ }
++- (bool)_moved:(uint32_t *)low high:(uint32_t *)high {
++    *low = UINT32_MAX; *high = 0;
++    for (NSUInteger i = kMost - std::max(kBurst,_burst); i < kMost; i++) {const uint32_t m = _means[i]; *low = std::min(*low, m); *high = std::max(*high, m);}
++    return *high > *low + *low / 8u + 4u;
++}
++- (bool)_moved {uint32_t low, high; return [self _moved:&low high:&high];}
+ - (BOOL)mergeInto:(const PdxGpuOut *)out zoom:(float)zoom {
+     pthread_mutex_lock(&_lock);
+     const uint64_t begun=now_us(),epoch=out->epoch;
++    v36Taking.store(true,std::memory_order_relaxed);        // until the six pictures are chosen
+     while (epoch==_epoch && pdx_isp_hdr(_options) && !_dead && !_held && !_bursting &&
+            (_boot.waitMerge(now_us(),out->deadline) ||
+-            (_merge && _ring.count<kBurst && now_us()-begun<400000u))) {
++            (_merge && _ring.count<std::max(kBurst,_burst) && now_us()-begun<400000u) ||
++            (_merge && _now.recover>0 && (_now.moving || [self _moved]) && now_us()-begun<900000u))) {
+         pthread_mutex_unlock(&_lock); usleep(20000); pthread_mutex_lock(&_lock);
+     }
+     if (now_us() - begun > 20000u) os_log_error(gpu_log(), "c38: waited %llu ms for the merge kernels, there=%d", (now_us() - begun) / 1000u, _merge != nil);
+-    uint32_t low = UINT32_MAX, high = 0;
+-    for (uint32_t m : _means) {low = std::min(low, m); high = std::max(high, m);}
+-    const char *why = epoch!=_epoch || out->route!=_now.lens ? "new stream" : !pdx_isp_hdr(_options) ? "off" : _dead || !_isp || !_merge ? "not compiled" : (_bursting || _held) ? "busy" : _ring.count != kBurst ? "too few pictures" :
+-                      high > low + low / 8u + 4u ? "exposure moved" : nullptr;
++    v36Taking.store(false,std::memory_order_relaxed);
++    uint32_t low = 0, high = 0;
++    const bool moved = [self _moved:&low high:&high];
++    const char *why = epoch!=_epoch || out->route!=_now.lens ? "new stream" : !pdx_isp_hdr(_options) ? "off" : _dead || !_isp || !_merge ? "not compiled" : (_bursting || _held) ? "busy" : _ring.count != std::max(kBurst,_burst) ? "too few pictures" :
++                      moved ? "exposure moved" : nullptr;
+     NSMutableArray<Buf> *frames = why ? nil : [_ring mutableCopy];
+     const PdxGpuPicture n = _now; const White w = _white; Pipes *ps = _merge;
+     const BOOL p3 = pdx_isp_mode(_options) == PDX_ISP_P3;
+diff --git a/pdxcam-user/gpu/Quad.metal b/pdxcam-user/gpu/Quad.metal
+index 47d1fe6..5cf1005 100755
+--- a/pdxcam-user/gpu/Quad.metal
++++ b/pdxcam-user/gpu/Quad.metal
+@@ -150,6 +150,9 @@ inline RGB colorRGB(RGB z,constant Params& p){
+  }
+  return q;
+ }
++// v36: green clips first and red and blue behind it, so a blown white ends a little green or cyan. Where green is at the end and the other two are
++// near it anyway, all three were white. hdr 3 only: photos of the current version.
++inline float v3level(float r,float g,float b,float full){return full*sat((min(r,b)/max(g,.001f)-.72f)*6.f);}
+ kernel void develop(device const Storage* a B(0),constant Params& p B(1),
+  device const White* wb B(2),device StoredRGB* rgb B(3),uint2 t GRID){
+  int x=t.x,y=t.y;if(x>=p.w||y>=p.h)return;
+@@ -158,6 +161,7 @@ kernel void develop(device const Storage* a B(0),constant Params& p B(1),
+  float full=sat((z.g-.86f)/.12f);
+  z.r*=wb->r*p.exposure;z.g*=wb->g*p.exposure;z.b*=wb->b*p.exposure;
+  z.r=lerpf(z.r,min(z.r,z.g),full);z.b=lerpf(z.b,min(z.b,z.g),full);
++ if(p.hdr==3){float q=v3level(z.r,z.g,z.b,full);z.r=lerpf(z.r,z.g,q);z.b=lerpf(z.b,z.g,q);}
+  rgb[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+ inline float lum709(RGB q){return .2126f*q.r+.7152f*q.g+.0722f*q.b;}
+diff --git a/pdxcam-user/gpu/Source.inc b/pdxcam-user/gpu/Source.inc
+index b232b7f..df037de 100644
+--- a/pdxcam-user/gpu/Source.inc
++++ b/pdxcam-user/gpu/Source.inc
+@@ -211,6 +211,9 @@ inline RGB colorRGB(RGB z,constant Params& p){
+  }
+  return q;
+ }
++// v36: green clips first and red and blue behind it, so a blown white ends a little green or cyan. Where green is at the end and the other two are
++// near it anyway, all three were white. hdr 3 only: photos of the current version.
++inline float v3level(float r,float g,float b,float full){return full*sat((min(r,b)/max(g,.001f)-.72f)*6.f);}
+ kernel void develop(device const Storage* a B(0),constant Params& p B(1),
+  device const White* wb B(2),device StoredRGB* rgb B(3),uint2 t GRID){
+  int x=t.x,y=t.y;if(x>=p.w||y>=p.h)return;
+@@ -219,6 +222,7 @@ kernel void develop(device const Storage* a B(0),constant Params& p B(1),
+  float full=sat((z.g-.86f)/.12f);
+  z.r*=wb->r*p.exposure;z.g*=wb->g*p.exposure;z.b*=wb->b*p.exposure;
+  z.r=lerpf(z.r,min(z.r,z.g),full);z.b=lerpf(z.b,min(z.b,z.g),full);
++ if(p.hdr==3){float q=v3level(z.r,z.g,z.b,full);z.r=lerpf(z.r,z.g,q);z.b=lerpf(z.b,z.g,q);}
+  rgb[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+ inline float lum709(RGB q){return .2126f*q.r+.7152f*q.g+.0722f*q.b;}
+@@ -673,12 +677,22 @@ inline float v3film(float x){
+     float t=x<.54f?x:1.f-.2116f/(x-.08f);
+     return t+.16f*t*(1.f-t)*(2.f*t-.55f);
+ }
+-inline half4 v3exp(float y){return v3vec(v3film(y*.45f),v3film(y),v3film(y*2.25f),0);}
++inline half4 v3expo(float y,float low){
++    low=lerpf(.45f,low,sat(y*1.5f-.1f));        // shadows see the same three frames whatever was held back
++    return v3vec(v3film(y*low),v3film(y),v3film(y*2.25f),0);
++}
++inline half4 v3exp(float y){return v3expo(y,.45f);}
++// v36, hdr 2: light the kernel held back comes back as exposure. The short virtual frame then has to reach further down, or the recovered
++// highlights all end on the flat part of the shoulder.
++inline float v3low(constant Params& p){return p.hdr==2?.45f/(1.f+.3f*max(0.f,p.exposure-1.f)):.45f;}
++// Noise of the sensor data as developed, in raw steps: 0 clean (today's daylight and lit rooms), 1 a dark room at high gain. After a merge it is the merged noise.
++// nr, in the bands only: what is left of readVar's sigma; the zoom path adds up its pictures but knows the noise of one alone.
++inline float v3iso(constant Params& p){return p.hdr==2?sat((sqrt(max(0.f,p.readVar))*p.nr*p.exposure-1.5f)/2.5f):0.f;}
+ inline float v3weight(float y,float c,float s){
+     return (.012f+c)*(.045f+s)*(.06f+1.f/(1.f+12.f*squaref(y-.48f)));
+ }
+-inline half4 v3weights(RGB q,float y,float contrast){
+-    half4 e=v3exp(y);
++inline half4 v3weightsLow(RGB q,float y,float contrast,float low){
++    half4 e=v3expo(y,low);
+     float edgeContrast=contrast;
+     contrast*=sat(1.f-contrast*6.f);
+ 
+@@ -689,6 +703,12 @@ inline half4 v3weights(RGB q,float y,float contrast){
+     float sum=a+b+c;
+     return v3vec(a/sum,b/sum,c/sum,edgeContrast);
+ }
++inline half4 v3weights(RGB q,float y,float contrast){return v3weightsLow(q,y,contrast,.45f);}
++// v36: the part of the detail that runs across the local edge; along it there is only noise. A flat place mixes both.
++inline float v3across(float m,float l,float r,float u,float d){
++    float gx=squaref(r-l)+squaref(m-.5f*(l+r)),gy=squaref(d-u)+squaref(m-.5f*(u+d)),t=(gx+1.e-7f)/(gx+gy+2.e-7f);
++    return t*(m-.5f*(l+r))+(1.f-t)*(m-.5f*(u+d));
++}
+ inline float v3Y(device const StoredRGB *a,int w,int h,int x,int y){
+     return max(0.f,lum709(loadRGB(a[edge(y,h)*w+edge(x,w)])));
+ }
+@@ -701,17 +721,25 @@ kernel void v3Seed(device const StoredRGB* a B(0),constant Params& p B(1),device
+     for(int k=v*8+u;k<100;k+=64)tile[k]=v3Y(a,p.w,p.h,x-u+k%10-1,y-v+k/10-1);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     int i=11+10*v+u;
+-    float m=tile[i],c=abs(m-.25f*(tile[i-1]+tile[i+1]+tile[i-10]+tile[i+10]));
++    float m=tile[i],l=tile[i-1],r=tile[i+1],o=tile[i-10],d=tile[i+10],c=abs(m-.25f*(l+r+o+d));
+ #else
+     float m=v3Y(a,p.w,p.h,x,y);
+-    float c=abs(m-.25f*(v3Y(a,p.w,p.h,x-1,y)+v3Y(a,p.w,p.h,x+1,y)+v3Y(a,p.w,p.h,x,y-1)+v3Y(a,p.w,p.h,x,y+1)));
++    float l=v3Y(a,p.w,p.h,x-1,y),r=v3Y(a,p.w,p.h,x+1,y),o=v3Y(a,p.w,p.h,x,y-1),d=v3Y(a,p.w,p.h,x,y+1),c=abs(m-.25f*(l+r+o+d));
+ #endif
+-    if(x<p.w&&y<p.h&&int(t.y)<p.rows)dst[y*p.w+x]=v3weights(loadRGB(a[y*p.w+x]),m,c);
++    if(x>=p.w||y>=p.h||int(t.y)>=p.rows)return;
++    half4 z=v3weightsLow(loadRGB(a[y*p.w+x]),m,c,v3low(p));
++    // The three weights add up to one: the third makes room for the signed detail.
++    if(p.hdr==2)z.z=Storage(v3across(m,l,r,o,d));
++    dst[y*p.w+x]=z;
+ }
+ inline V3Node v3leaf(RGB q,half4 w){
+     float l=max(0.f,lum709(q));
+     return {v3exp(l),v3vec(w.x,w.y,w.z,l),v3vec(q.r-l,q.b-l,0,0)};
+ }
++inline V3Node v3leafOf(RGB q,half4 w,constant Params& p){
++    float l=max(0.f,lum709(q));
++    return {v3expo(l,v3low(p)),v3vec(w.x,w.y,p.hdr==2?max(0.f,1.f-float(w.x)-float(w.y)):float(w.z),l),v3vec(q.r-l,q.b-l,0,0)};
++}
+ inline half4 v3add(half4 a,half4 b,float k){
+ #ifdef __METAL_VERSION__
+     return a+b*Storage(k);
+@@ -726,7 +754,7 @@ kernel void v3Down(device const StoredRGB* a B(0),constant Params& p B(1),device
+     V3Node n={};
+     for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+         int k=edge(2*y+j,p.h)*p.w+edge(2*x+i,p.w);
+-        V3Node z; if(p.level==0)z=v3leaf(loadRGB(a[k]),wt[k]);else z=prev[k];
++        V3Node z; if(p.level==0)z=v3leafOf(loadRGB(a[k]),wt[k],p);else z=prev[k];
+         float s=(i?.25f:.5f)*(j?.25f:.5f);
+         n.e=v3add(n.e,z.e,s);n.w=v3add(n.w,z.w,s);n.c=v3add(n.c,z.c,s);
+     }
+@@ -757,7 +785,23 @@ inline V3Node v3recon(V3Node z,V3Node b,constant Params& p){
+     k*=1.f-.88f*sat((dc-.035f-6*s)*9.f);
+     float shrink=p.level==0?.12f:.34f;
+     float denoise=shrink*smooth*delta/(1.f+squaref(delta/(2.f*s)));
+-    z.e.w=Storage(v3lap(z,b)-denoise);
++    float y=v3lap(z,b)-denoise;
++    if(p.hdr==2 && p.level>0){
++        // Shrink only noise-consistent shadow detail. Protect steps across
++        // pyramid scales and leave unity exposure unchanged.
++        // v36: every level averages four of the one below, so its noise is about half (and correctRaw took the finest already). With one threshold for all of them the coarse levels took
++        // real shading for noise and a bright thing in the dark got a glow some 40 px wide.
++        float n=max(.0001f,s/float(2<<p.level)),flat=sat((.16f-l)*10.f)/(1.f+squaref(delta/n));
++        float iso=v3iso(p),blend=flat*max(sat((p.exposure-1.f)*1.2f),iso);
++        y=lerpf(y,float(b.e.w),.94f*blend);
++        // The plain brightness calms down the same way from the top on: the last step leans on it.
++        z.w.w=Storage(lerpf(l,b.w.w,.94f*flat*max(sat((p.exposure-1.f)*1.2f),.4f*iso)));
++        // Colour is judged on its own: blotches of the size of this level go wherever colour does not change more than its noise, up to the
++        // mid tones and whatever the brightness does there. Brightness keeps the rule above.
++        float still=iso*sat((.60f-l)*3.f)*sat(1.6f-dc/(3.f*n+.0006f+.1f*l));
++        k=max(lerpf(k,1.f,blend),.97f*still);
++    }
++    z.e.w=Storage(y);
+     z.c.z=Storage(lerpf(z.c.x,b.c.z,k));
+     z.c.w=Storage(lerpf(z.c.y,b.c.w,k));
+     return z;
+@@ -769,7 +813,22 @@ kernel void v3Up(device V3Node *z B(0),constant Params& p B(1),device const V3No
+     if(p.level==4){
+         V3Node zero={};
+         a.e.w=Storage(v3lap(a,zero));a.c.z=a.c.x;a.c.w=a.c.y;
+-    }else a=v3recon(a,v3parent(parent,p.w,p.h,x,y),p);
++    }else{
++        V3Node b=v3parent(parent,p.w,p.h,x,y);
++        // Extra 16 px of support fits inside the 96-row band halo. Read
++        // only the complete parent, never neighbours of this in-place pass.
++        if(p.level==3 && p.hdr==2 && p.exposure>2.f && b.w.w<.15f){
++            int w=(p.w+1)/2,h=(p.h+1)/2;
++            float avg=0.f,den=0.f;
++            for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i){
++                V3Node v=parent[edge(y/2+j,h)*w+edge(x/2+i,w)];
++                float wt=1.f/(1.f+squaref((float(v.w.w)-b.w.w)*600.f));
++                avg+=wt*v.e.w;den+=wt;
++            }
++            b.e.w=Storage(lerpf(b.e.w,avg/max(.001f,den),sat((p.exposure-2.f)*.5f)));
++        }
++        a=v3recon(a,b,p);
++    }
+     z[k]=a;
+ }
+ inline RGB v3mixRGB(RGB a,RGB b,float t){
+@@ -788,7 +847,7 @@ inline RGB v3lookup(device const StoredRGB* lut,RGB q){
+ inline float v3cac(float u,float v,float c,float y){
+     return 1.f-.88f*sat((min(u,v)-.018f)*18.f)*sat(c*16.f)*sat((y-.11f)*5.f);
+ }
+-inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){
++inline RGB v3finishOf(V3Node z,V3Node b,float c,float across,constant Params& p){
+     V3Node a=v3recon(z,b,p);
+     float l=z.w.w,s=v3sigma(l,p),d=l-b.w.w;
+     float u=a.c.z,v=a.c.w;
+@@ -803,14 +862,41 @@ inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){
+     yy-=.48f*quiet*d*sat(1.f-abs(d)/(8.f*s))*sat(1.f-c/(8.f*s));
+     float gain=v3cac(u,v,c,l)*sat(l/(l+2*s+.004f))*(1.f-sat((l-.68f)/.34f));
+     gain*=min(2.f,yy/max(l,.001f));
++    if(p.hdr==2){
++        // v36. raw: how near this is to the end of the sensor's scale, whatever exposure put on top.
++        float raw=l/max(1.f,p.exposure),iso=v3iso(p);
++        // Fine detail across edges only, above the noise and not at hard steps, where it would draw a halo.
++        float fine=max(0.f,abs(across)-1.2f*s);fine*=sat(fine*60.f)*sat(1.f-abs(across)*18.f);
++        yy+=(across<0.f?-1.f:1.f)*min(.018f,.34f*fine)*(1.f-.75f*skin)*(1.f-iso)*sat((l-.02f)*12.f)*sat((.95f-raw)*5.f);
++        // Only quiet shadows at elevated exposure or noise: retain high-frequency edges.
++        float den=max(sat((p.exposure-1.f)*.75f),iso)*quiet*sat(1.f-c/(4.f*s));
++        // Towards what the same curve makes of the calmer brightness one level up. That level's own result carries the glow of whatever is bright nearby.
++        V3Node calm=b;calm.e=v3expo(b.w.w,v3low(p));
++        yy=lerpf(yy,v3lap(calm,zero),.82f*den);
++        // The end of the scale becomes white instead of the grey the fusion leaves it at: .26 short of .92 with nothing held back, less with.
++        float white=sat((raw-.5f)/.47f);white*=white*(3.f-2.f*white);
++        yy+=.26f*white/(max(1.f,p.exposure)*sqrt(max(1.f,p.exposure)));
++        // Where a channel has clipped its ratio to the others is lost: what is nearly neutral there becomes neutral, along the way and not at once.
++        // A strong colour is one the sensor still saw: it only gives way to the shoulder. No extra colour for skin: beige walls got it too.
++        float vivid=max(abs(u),max(abs(v),abs(.2126f*u+.0722f*v)/.7152f))/max(l,.05f);
++        float gone=sat((raw-.62f)/.30f);gone*=gone*(3.f-2.f*gone);
++        float shoulder=max(0.f,raw-.58f);
++        gain=v3cac(u,v,c,l)*sat(l/(l+2*s+.004f))*(1.f-gone*sat(1.5f-5.f*vivid))*
++             min(2.f,yy/max(l,.001f))/(1.f+2.8f*shoulder*shoulder);
++        float green=-(.2126f*u+.0722f*v)/.7152f;
++        float head=max(.001f,max(green,max(u,v)));
++        float foot=max(.001f,-min(green,min(u,v)));
++        gain=max(0.f,min(gain,min((1.f-yy)/head,yy/foot)));
++    }
+     u*=gain;v*=gain;
+     return {oetf(yy+u),oetf(yy-(.2126f*u+.0722f*v)/.7152f),oetf(yy+v)};
+ }
++inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){return v3finishOf(z,b,c,0.f,p);}
+ kernel void v3Finish(device StoredRGB* a B(0),constant Params& p B(1),device const half4* wt B(2),
+  device const V3Node *parent B(3),device const StoredRGB* lut B(4),uint2 t GRID){
+     int x=t.x,y=t.y+p.top,k=y*p.w+x;
+     if(x>=p.w||y>=p.h||int(t.y)>=p.rows)return;
+-    RGB q=v3finish(v3leaf(loadRGB(a[k]),wt[k]),v3parent(parent,p.w,p.h,x,y),wt[k].w,p);
++    RGB q=v3finishOf(v3leafOf(loadRGB(a[k]),wt[k],p),v3parent(parent,p.w,p.h,x,y),wt[k].w,wt[k].z,p);
+     a[k]=storeRGB(v3lookup(lut,q));
+ }
+ inline float v3coord(device const float *mesh,float x,float y){
+@@ -919,6 +1005,7 @@ kernel void v3SR(device const uchar* a B(0),constant Params& p B(1),device const
+     float bb=max(0.f,blue/max(bwgt,.001f)-64.f)*v3shade(grid,p,x,y,3)/959.f;
+     float clip=sat((gg-.86f)/.12f);
+     rr=lerpf(rr*wb->r,min(gg,rr*wb->r),clip);bb=lerpf(bb*wb->b,min(gg,bb*wb->b),clip);
++    if(p.hdr==3){float q=v3level(rr,gg,bb,clip);rr=lerpf(rr,gg,q);bb=lerpf(bb,gg,q);}
+     RGB z={rr*p.exposure,gg*p.exposure,bb*p.exposure};
+     out[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+@@ -1023,6 +1110,7 @@ kernel void v3RGB(device const Storage* a B(0),constant Params& p B(1),
+  float full=sat((z.g-.86f)/.12f);
+  z.r*=wb->r*p.exposure;z.g*=wb->g*p.exposure;z.b*=wb->b*p.exposure;
+  z.r=lerpf(z.r,min(z.r,z.g),full);z.b=lerpf(z.b,min(z.b,z.g),full);
++ if(p.hdr==3){float q=v3level(z.r,z.g,z.b,full);z.r=lerpf(z.r,z.g,q);z.b=lerpf(z.b,z.g,q);}
+  rgb[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+ kernel void v3Pack(device const StoredRGB* a B(0),constant Params& p B(1),device uint* yy B(2),device uint* uv B(3),uint2 t GRID){
+diff --git a/pdxcam-user/gpu/V3.metal b/pdxcam-user/gpu/V3.metal
+index 6eb41c6..c1417c4 100755
+--- a/pdxcam-user/gpu/V3.metal
++++ b/pdxcam-user/gpu/V3.metal
+@@ -15,12 +15,22 @@ inline float v3film(float x){
+     float t=x<.54f?x:1.f-.2116f/(x-.08f);
+     return t+.16f*t*(1.f-t)*(2.f*t-.55f);
+ }
+-inline half4 v3exp(float y){return v3vec(v3film(y*.45f),v3film(y),v3film(y*2.25f),0);}
++inline half4 v3expo(float y,float low){
++    low=lerpf(.45f,low,sat(y*1.5f-.1f));        // shadows see the same three frames whatever was held back
++    return v3vec(v3film(y*low),v3film(y),v3film(y*2.25f),0);
++}
++inline half4 v3exp(float y){return v3expo(y,.45f);}
++// v36, hdr 2: light the kernel held back comes back as exposure. The short virtual frame then has to reach further down, or the recovered
++// highlights all end on the flat part of the shoulder.
++inline float v3low(constant Params& p){return p.hdr==2?.45f/(1.f+.3f*max(0.f,p.exposure-1.f)):.45f;}
++// Noise of the sensor data as developed, in raw steps: 0 clean (today's daylight and lit rooms), 1 a dark room at high gain. After a merge it is the merged noise.
++// nr, in the bands only: what is left of readVar's sigma; the zoom path adds up its pictures but knows the noise of one alone.
++inline float v3iso(constant Params& p){return p.hdr==2?sat((sqrt(max(0.f,p.readVar))*p.nr*p.exposure-1.5f)/2.5f):0.f;}
+ inline float v3weight(float y,float c,float s){
+     return (.012f+c)*(.045f+s)*(.06f+1.f/(1.f+12.f*squaref(y-.48f)));
+ }
+-inline half4 v3weights(RGB q,float y,float contrast){
+-    half4 e=v3exp(y);
++inline half4 v3weightsLow(RGB q,float y,float contrast,float low){
++    half4 e=v3expo(y,low);
+     float edgeContrast=contrast;
+     contrast*=sat(1.f-contrast*6.f);
+ 
+@@ -31,6 +41,12 @@ inline half4 v3weights(RGB q,float y,float contrast){
+     float sum=a+b+c;
+     return v3vec(a/sum,b/sum,c/sum,edgeContrast);
+ }
++inline half4 v3weights(RGB q,float y,float contrast){return v3weightsLow(q,y,contrast,.45f);}
++// v36: the part of the detail that runs across the local edge; along it there is only noise. A flat place mixes both.
++inline float v3across(float m,float l,float r,float u,float d){
++    float gx=squaref(r-l)+squaref(m-.5f*(l+r)),gy=squaref(d-u)+squaref(m-.5f*(u+d)),t=(gx+1.e-7f)/(gx+gy+2.e-7f);
++    return t*(m-.5f*(l+r))+(1.f-t)*(m-.5f*(u+d));
++}
+ inline float v3Y(device const StoredRGB *a,int w,int h,int x,int y){
+     return max(0.f,lum709(loadRGB(a[edge(y,h)*w+edge(x,w)])));
+ }
+@@ -43,17 +59,25 @@ kernel void v3Seed(device const StoredRGB* a B(0),constant Params& p B(1),device
+     for(int k=v*8+u;k<100;k+=64)tile[k]=v3Y(a,p.w,p.h,x-u+k%10-1,y-v+k/10-1);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     int i=11+10*v+u;
+-    float m=tile[i],c=abs(m-.25f*(tile[i-1]+tile[i+1]+tile[i-10]+tile[i+10]));
++    float m=tile[i],l=tile[i-1],r=tile[i+1],o=tile[i-10],d=tile[i+10],c=abs(m-.25f*(l+r+o+d));
+ #else
+     float m=v3Y(a,p.w,p.h,x,y);
+-    float c=abs(m-.25f*(v3Y(a,p.w,p.h,x-1,y)+v3Y(a,p.w,p.h,x+1,y)+v3Y(a,p.w,p.h,x,y-1)+v3Y(a,p.w,p.h,x,y+1)));
++    float l=v3Y(a,p.w,p.h,x-1,y),r=v3Y(a,p.w,p.h,x+1,y),o=v3Y(a,p.w,p.h,x,y-1),d=v3Y(a,p.w,p.h,x,y+1),c=abs(m-.25f*(l+r+o+d));
+ #endif
+-    if(x<p.w&&y<p.h&&int(t.y)<p.rows)dst[y*p.w+x]=v3weights(loadRGB(a[y*p.w+x]),m,c);
++    if(x>=p.w||y>=p.h||int(t.y)>=p.rows)return;
++    half4 z=v3weightsLow(loadRGB(a[y*p.w+x]),m,c,v3low(p));
++    // The three weights add up to one: the third makes room for the signed detail.
++    if(p.hdr==2)z.z=Storage(v3across(m,l,r,o,d));
++    dst[y*p.w+x]=z;
+ }
+ inline V3Node v3leaf(RGB q,half4 w){
+     float l=max(0.f,lum709(q));
+     return {v3exp(l),v3vec(w.x,w.y,w.z,l),v3vec(q.r-l,q.b-l,0,0)};
+ }
++inline V3Node v3leafOf(RGB q,half4 w,constant Params& p){
++    float l=max(0.f,lum709(q));
++    return {v3expo(l,v3low(p)),v3vec(w.x,w.y,p.hdr==2?max(0.f,1.f-float(w.x)-float(w.y)):float(w.z),l),v3vec(q.r-l,q.b-l,0,0)};
++}
+ inline half4 v3add(half4 a,half4 b,float k){
+ #ifdef __METAL_VERSION__
+     return a+b*Storage(k);
+@@ -68,7 +92,7 @@ kernel void v3Down(device const StoredRGB* a B(0),constant Params& p B(1),device
+     V3Node n={};
+     for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+         int k=edge(2*y+j,p.h)*p.w+edge(2*x+i,p.w);
+-        V3Node z; if(p.level==0)z=v3leaf(loadRGB(a[k]),wt[k]);else z=prev[k];
++        V3Node z; if(p.level==0)z=v3leafOf(loadRGB(a[k]),wt[k],p);else z=prev[k];
+         float s=(i?.25f:.5f)*(j?.25f:.5f);
+         n.e=v3add(n.e,z.e,s);n.w=v3add(n.w,z.w,s);n.c=v3add(n.c,z.c,s);
+     }
+@@ -99,7 +123,23 @@ inline V3Node v3recon(V3Node z,V3Node b,constant Params& p){
+     k*=1.f-.88f*sat((dc-.035f-6*s)*9.f);
+     float shrink=p.level==0?.12f:.34f;
+     float denoise=shrink*smooth*delta/(1.f+squaref(delta/(2.f*s)));
+-    z.e.w=Storage(v3lap(z,b)-denoise);
++    float y=v3lap(z,b)-denoise;
++    if(p.hdr==2 && p.level>0){
++        // Shrink only noise-consistent shadow detail. Protect steps across
++        // pyramid scales and leave unity exposure unchanged.
++        // v36: every level averages four of the one below, so its noise is about half (and correctRaw took the finest already). With one threshold for all of them the coarse levels took
++        // real shading for noise and a bright thing in the dark got a glow some 40 px wide.
++        float n=max(.0001f,s/float(2<<p.level)),flat=sat((.16f-l)*10.f)/(1.f+squaref(delta/n));
++        float iso=v3iso(p),blend=flat*max(sat((p.exposure-1.f)*1.2f),iso);
++        y=lerpf(y,float(b.e.w),.94f*blend);
++        // The plain brightness calms down the same way from the top on: the last step leans on it.
++        z.w.w=Storage(lerpf(l,b.w.w,.94f*flat*max(sat((p.exposure-1.f)*1.2f),.4f*iso)));
++        // Colour is judged on its own: blotches of the size of this level go wherever colour does not change more than its noise, up to the
++        // mid tones and whatever the brightness does there. Brightness keeps the rule above.
++        float still=iso*sat((.60f-l)*3.f)*sat(1.6f-dc/(3.f*n+.0006f+.1f*l));
++        k=max(lerpf(k,1.f,blend),.97f*still);
++    }
++    z.e.w=Storage(y);
+     z.c.z=Storage(lerpf(z.c.x,b.c.z,k));
+     z.c.w=Storage(lerpf(z.c.y,b.c.w,k));
+     return z;
+@@ -111,7 +151,22 @@ kernel void v3Up(device V3Node *z B(0),constant Params& p B(1),device const V3No
+     if(p.level==4){
+         V3Node zero={};
+         a.e.w=Storage(v3lap(a,zero));a.c.z=a.c.x;a.c.w=a.c.y;
+-    }else a=v3recon(a,v3parent(parent,p.w,p.h,x,y),p);
++    }else{
++        V3Node b=v3parent(parent,p.w,p.h,x,y);
++        // Extra 16 px of support fits inside the 96-row band halo. Read
++        // only the complete parent, never neighbours of this in-place pass.
++        if(p.level==3 && p.hdr==2 && p.exposure>2.f && b.w.w<.15f){
++            int w=(p.w+1)/2,h=(p.h+1)/2;
++            float avg=0.f,den=0.f;
++            for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i){
++                V3Node v=parent[edge(y/2+j,h)*w+edge(x/2+i,w)];
++                float wt=1.f/(1.f+squaref((float(v.w.w)-b.w.w)*600.f));
++                avg+=wt*v.e.w;den+=wt;
++            }
++            b.e.w=Storage(lerpf(b.e.w,avg/max(.001f,den),sat((p.exposure-2.f)*.5f)));
++        }
++        a=v3recon(a,b,p);
++    }
+     z[k]=a;
+ }
+ inline RGB v3mixRGB(RGB a,RGB b,float t){
+@@ -130,7 +185,7 @@ inline RGB v3lookup(device const StoredRGB* lut,RGB q){
+ inline float v3cac(float u,float v,float c,float y){
+     return 1.f-.88f*sat((min(u,v)-.018f)*18.f)*sat(c*16.f)*sat((y-.11f)*5.f);
+ }
+-inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){
++inline RGB v3finishOf(V3Node z,V3Node b,float c,float across,constant Params& p){
+     V3Node a=v3recon(z,b,p);
+     float l=z.w.w,s=v3sigma(l,p),d=l-b.w.w;
+     float u=a.c.z,v=a.c.w;
+@@ -145,14 +200,41 @@ inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){
+     yy-=.48f*quiet*d*sat(1.f-abs(d)/(8.f*s))*sat(1.f-c/(8.f*s));
+     float gain=v3cac(u,v,c,l)*sat(l/(l+2*s+.004f))*(1.f-sat((l-.68f)/.34f));
+     gain*=min(2.f,yy/max(l,.001f));
++    if(p.hdr==2){
++        // v36. raw: how near this is to the end of the sensor's scale, whatever exposure put on top.
++        float raw=l/max(1.f,p.exposure),iso=v3iso(p);
++        // Fine detail across edges only, above the noise and not at hard steps, where it would draw a halo.
++        float fine=max(0.f,abs(across)-1.2f*s);fine*=sat(fine*60.f)*sat(1.f-abs(across)*18.f);
++        yy+=(across<0.f?-1.f:1.f)*min(.018f,.34f*fine)*(1.f-.75f*skin)*(1.f-iso)*sat((l-.02f)*12.f)*sat((.95f-raw)*5.f);
++        // Only quiet shadows at elevated exposure or noise: retain high-frequency edges.
++        float den=max(sat((p.exposure-1.f)*.75f),iso)*quiet*sat(1.f-c/(4.f*s));
++        // Towards what the same curve makes of the calmer brightness one level up. That level's own result carries the glow of whatever is bright nearby.
++        V3Node calm=b;calm.e=v3expo(b.w.w,v3low(p));
++        yy=lerpf(yy,v3lap(calm,zero),.82f*den);
++        // The end of the scale becomes white instead of the grey the fusion leaves it at: .26 short of .92 with nothing held back, less with.
++        float white=sat((raw-.5f)/.47f);white*=white*(3.f-2.f*white);
++        yy+=.26f*white/(max(1.f,p.exposure)*sqrt(max(1.f,p.exposure)));
++        // Where a channel has clipped its ratio to the others is lost: what is nearly neutral there becomes neutral, along the way and not at once.
++        // A strong colour is one the sensor still saw: it only gives way to the shoulder. No extra colour for skin: beige walls got it too.
++        float vivid=max(abs(u),max(abs(v),abs(.2126f*u+.0722f*v)/.7152f))/max(l,.05f);
++        float gone=sat((raw-.62f)/.30f);gone*=gone*(3.f-2.f*gone);
++        float shoulder=max(0.f,raw-.58f);
++        gain=v3cac(u,v,c,l)*sat(l/(l+2*s+.004f))*(1.f-gone*sat(1.5f-5.f*vivid))*
++             min(2.f,yy/max(l,.001f))/(1.f+2.8f*shoulder*shoulder);
++        float green=-(.2126f*u+.0722f*v)/.7152f;
++        float head=max(.001f,max(green,max(u,v)));
++        float foot=max(.001f,-min(green,min(u,v)));
++        gain=max(0.f,min(gain,min((1.f-yy)/head,yy/foot)));
++    }
+     u*=gain;v*=gain;
+     return {oetf(yy+u),oetf(yy-(.2126f*u+.0722f*v)/.7152f),oetf(yy+v)};
+ }
++inline RGB v3finish(V3Node z,V3Node b,float c,constant Params& p){return v3finishOf(z,b,c,0.f,p);}
+ kernel void v3Finish(device StoredRGB* a B(0),constant Params& p B(1),device const half4* wt B(2),
+  device const V3Node *parent B(3),device const StoredRGB* lut B(4),uint2 t GRID){
+     int x=t.x,y=t.y+p.top,k=y*p.w+x;
+     if(x>=p.w||y>=p.h||int(t.y)>=p.rows)return;
+-    RGB q=v3finish(v3leaf(loadRGB(a[k]),wt[k]),v3parent(parent,p.w,p.h,x,y),wt[k].w,p);
++    RGB q=v3finishOf(v3leafOf(loadRGB(a[k]),wt[k],p),v3parent(parent,p.w,p.h,x,y),wt[k].w,wt[k].z,p);
+     a[k]=storeRGB(v3lookup(lut,q));
+ }
+ inline float v3coord(device const float *mesh,float x,float y){
+@@ -261,6 +343,7 @@ kernel void v3SR(device const uchar* a B(0),constant Params& p B(1),device const
+     float bb=max(0.f,blue/max(bwgt,.001f)-64.f)*v3shade(grid,p,x,y,3)/959.f;
+     float clip=sat((gg-.86f)/.12f);
+     rr=lerpf(rr*wb->r,min(gg,rr*wb->r),clip);bb=lerpf(bb*wb->b,min(gg,bb*wb->b),clip);
++    if(p.hdr==3){float q=v3level(rr,gg,bb,clip);rr=lerpf(rr,gg,q);bb=lerpf(bb,gg,q);}
+     RGB z={rr*p.exposure,gg*p.exposure,bb*p.exposure};
+     out[y*p.w+x]=storeRGB(colorRGB(z,p));
+ }
+diff --git b/pdxcam-user/gpu/V36Night.h b/pdxcam-user/gpu/V36Night.h
+new file mode 100644
+index 0000000..37d4575
+--- /dev/null
++++ b/pdxcam-user/gpu/V36Night.h
+@@ -0,0 +1,30 @@
++#pragma once
++// v36: how many pictures a photo takes, and what a night mode would ask of the sensor. Plain C++, the tests run the same lines.
++#include <algorithm>
++#include <cstdint>
++enum : unsigned {kV36Few=6,kV36Most=8};
++// Noise of one frame in the dark parts, in raw steps (about 6 at gain 16, 9 at 32). Up to there six pictures are enough: two more
++// cost about 0.9 s of GPU time.
++// The gap between the two limits keeps the ring from changing its size back and forth.
++inline unsigned v36Frames(unsigned now,float sigmaDark){
++    return sigmaDark>=(now==kV36Most?6.8f:8.f)?kV36Most:kV36Few;
++}
++// Plan for a night mode. Only `frames` at a shutter of 30 ms or less is in use: the kernel (C49) holds the shutter within one frame of 33 ms so that the
++// preview keeps 30 fps, anything longer needs a longer frame from the sensor first (slow != 0).
++struct V36Night {unsigned frames,shutterUs;float gain;unsigned slow,totalMs;};
++// need: exposure the meter asks for, as gain at 30 ms. speed: movement in the picture, px per second of the raw frame. mains: 10000 or 8333 us.
++inline V36Night v36Night(float need,float speed,unsigned mains,bool slowShutter){
++    constexpr unsigned base=30000;constexpr float most=32.f;
++    V36Night p={need>24.f?kV36Most:kV36Few,base/mains*mains,0,0,0};
++    if(slowShutter&&need>8.f){
++        // No more than 2 px of blur, whole periods of the mains, no more than 1.0 s for all of the pictures.
++        const float blur=speed>1.f?2.e6f/speed:1.e6f;
++        const unsigned limit=unsigned(std::min(blur,120000.f));
++        const float want=base*need/8.f;                  // gain 8 is where read noise stops mattering
++        const unsigned t=unsigned(std::min(float(limit),want))/mains*mains;
++        if(t>p.shutterUs){p.shutterUs=t;p.slow=1;p.frames=std::clamp(1000000u/t,unsigned(kV36Few),unsigned(kV36Most));}
++    }
++    p.gain=std::clamp(need*base/float(p.shutterUs),1.f,most);
++    p.totalMs=p.frames*std::max(p.shutterUs,33333u)/1000u;
++    return p;
++}
+diff --git b/pdxcam-user/gpu/V36Photo.h b/pdxcam-user/gpu/V36Photo.h
+new file mode 100644
+index 0000000..f1a3c55
+--- /dev/null
++++ b/pdxcam-user/gpu/V36Photo.h
+@@ -0,0 +1,23 @@
++#pragma once
++// v36: host side of the photo path, plain C++ so the tests run the same lines.
++#include "Shared.h"
++#include "V3Budget.h"
++#include "V3Limits.h"
++#include "V36Night.h"
++#include <algorithm>
++// Noise of one frame of the burst from what measure() saw: sigmaDark where the signal averages about 20 steps, sigmaMid about 110. sigmaMid also
++// holds the texture of the scene, so the shot part may not claim more than the dark areas allow (all of sigmaDark^2 at 16 steps).
++inline void v36BurstNoise(Params &p,const White &w){
++    if(!(w.sigmaDark>0))return;
++    const float dark=w.sigmaDark*w.sigmaDark,mid=w.sigmaMid*w.sigmaMid;
++    p.shot=std::clamp(std::min((mid-dark)/90.f,dark/16.f),.02f,4.f);
++    p.readVar=std::max(.3f,dark-16.f*p.shot*.75f);
++}
++// The same after the merge: where the mid tones of a scene are all cloth or leaves, measure() reads their texture as noise and the photo loses it.
++// If all of sigmaDark^2 at 16 steps were shot noise, 110 steps would show 2.6 times the sigma; no sensor has more.
++inline void v36Merged(White &w){w.sigmaMid=std::min(w.sigmaMid,2.6f*w.sigmaDark);}
++// Highest point ahead of a burst of this size, from what the process holds now: all raw pictures plus their copy, then without them the alignment.
++inline bool v36Fits(uint64_t now,const V3Budget &b,int frames){
++    const uint64_t limit=(kV3PeakMB-6)*1048576,freed=uint64_t(frames-1)*b.rawPage,left=now>freed?now-freed:0;
++    return now+b.copy<limit&&left+std::max(b.alignment,b.merge)<limit;
++}
+diff --git a/pdxcam-user/gpu/V3Limits.h b/pdxcam-user/gpu/V3Limits.h
+index 134189a..859d49f 100755
+--- a/pdxcam-user/gpu/V3Limits.h
++++ b/pdxcam-user/gpu/V3Limits.h
+@@ -10,24 +10,28 @@ inline V3Window v3Window(int w,int h,float factor){
+     // Round outward to a Bayer cell, plus 32 px for flow, guide and pyramid context.
+     return {std::max(0,(int((w-w/z)*.5f)-32)&~1),std::max(0,(int((h-h/z)*.5f)-32)&~1)};
+ }
++constexpr uint64_t kV3PeakMB=550;       // v36: nothing is allocated that would take the process there
+ struct V3Strip {
+     int rows,cap;
+     int take(int remain)const{return std::min(remain,rows);}
+     bool advance(int used,double ms){
+         if(!std::isfinite(ms)||ms<0||ms>450)return false;
++        // v36: the short rest at the end of a pass says little; the pace is kept for the next pass unless even the rest was slow.
++        if(used<rows&&ms<=PDX_STRIP_MS)return true;
+         rows=std::min(cap,pdx_strip_next(used,ms));
+         return true;
+     }
+ };
+ inline V3Strip v3Limit(bool sr,bool search,bool block,bool sharp){
+-    if(sr)return {8,32};
+-    if(search)return {8,64};
+-    if(block)return {PDX_STRIP_FIRST_TEAM,64};
+-    if(sharp)return {8,16};
+-    return {PDX_STRIP_FIRST_TEAM,128};
++    // v36: the time a strip took decides, not the cap: with 128 rows most strips were over in 3 to 8 ms and cost a round trip of 1 to 2 ms each.
++    if(sr)return {8,128};
++    if(search)return {8,512};
++    if(block)return {PDX_STRIP_FIRST_TEAM,192};
++    if(sharp)return {8,64};
++    return {PDX_STRIP_FIRST_TEAM,2048};
+ }
+ inline bool v3CanReserve(uint64_t measured,uint64_t next){
+-    constexpr uint64_t usable=650000000ULL-20000000ULL;
++    constexpr uint64_t usable=(kV3PeakMB-6)*1048576;
+     return measured>0 && measured<=usable && next<=usable-measured;
+ }
+ // All transitions under the GPU owner's lock. Only the serial compiler publishes a stage.
+diff --git a/pdxcam-user/gpu/V3Photo.inc b/pdxcam-user/gpu/V3Photo.inc
+index 994662a..d46d074 100755
+--- a/pdxcam-user/gpu/V3Photo.inc
++++ b/pdxcam-user/gpu/V3Photo.inc
+@@ -1,10 +1,12 @@
+ // One stamped command buffer per stripe. The wall deadline also covers queue contention.
+ // Code 6 declines an over-budget shot without marking a healthy device as broken.
+ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSArray<Buf> *buffers,
+-                 int width,int height,Buf mark,int &serial,double &gpu,double &longest,uint64_t deadline){
++                 int width,int height,Buf mark,int &serial,double &gpu,double &longest,uint64_t deadline,V3Strip *pace=nullptr){
+     const BOOL team=[name isEqualToString:@"mergeCooperative"];
+-    auto limit=v3Limit([name isEqualToString:@"v3SR"],
++    V3Strip fresh=v3Limit([name isEqualToString:@"v3SR"],
+         [name isEqualToString:@"align8"]||[name isEqualToString:@"v3Back"],team,[name isEqualToString:@"sharpness"]);
++    if(pace&&!pace->cap)*pace=fresh;
++    V3Strip &limit=pace?*pace:fresh;           // the next band starts at the pace this one found
+     for(p.top=0;p.top<height;p.top+=p.rows) @autoreleasepool {
+         if(now_us()>=deadline)return 6;
+         p.rows=limit.take(height-p.top);
+@@ -31,7 +33,7 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+     const uint64_t start=now_us();
+     const NSUInteger pixels=NSUInteger(p.w)*p.h;
+     const auto photoPlan=v3Budget(p.w,p.h,p.stride,1,false,o->width,o->height,int(kSlots));
+-    if(photoPlan.peak>650000000ULL||(!sr&&!v3Need("raw stage",v3Page(6*pixels)+v3Page(2*pixels))))return NO;
++    if(photoPlan.peak>=kV3PeakMB*1048576||(!sr&&!v3Need("raw stage",v3Page(6*pixels)+v3Page(2*pixels))))return NO;
+     float mesh[884];
+     v3Calibrate(p,n.lens,w,mesh);
+     auto alloc=[&](NSUInteger size){return [_gpu newBufferWithLength:size options:MTLResourceStorageModePrivate];};
+@@ -43,9 +45,9 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+     *static_cast<int *>(mark.contents)=0;
+     double gpu=0,longest=0;
+     NSMutableDictionary<NSString *,NSNumber *> *times=[NSMutableDictionary new];
+-    auto execute=[&](NSString *name,Params q,NSArray<Buf> *buffers,int width,int height){
++    auto execute=[&](NSString *name,Params q,NSArray<Buf> *buffers,int width,int height,V3Strip *pace=nullptr){
+         const double before=gpu;
+-        int rc=v3Run(_slow,ps,name,q,buffers,width,height,mark,serial,gpu,longest,start+1000*kMergeLimit);
++        int rc=v3Run(_slow,ps,name,q,buffers,width,height,mark,serial,gpu,longest,start+1000*kMergeLimit,pace);
+         high=std::max(high,footprint_mb());
+         times[name]=@(times[name].doubleValue+gpu-before);
+         if(rc==6)os_log_error(gpu_log(),"isp3: photo deadline at %{public}@",name);
+@@ -57,7 +59,8 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+         const Buf raw=*source;
+         if(!m||!grid||!white||!raw)return NO;
+         if(!execute(@"v3Raw",p,@[raw,white,grid,fused?raw:grid,m],p.w,p.h))return NO;
+-        if(!execute(@"v3RGB",p,@[m,white,rgb],p.w,p.h))return NO;
++        Params q=p;if(n.modern)q.hdr=3;
++        if(!execute(@"v3RGB",q,@[m,white,rgb],p.w,p.h))return NO;
+     }
+     *source=nil;        // c39: 48 MB of fused planes are not needed past this point
+     const unsigned style=v3Style.load(std::memory_order_relaxed);
+@@ -83,6 +86,7 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+         if(rc)[self _fail:"v3 band copy" code:rc];
+         return rc==0;
+     };
++    V3Strip pace[10]={};                        // Seed, Down 0-3, Up 1-4, Finish
+     for(int y=0,k=0;y<p.h;y+=kV3Core,++k) @autoreleasepool {
+         const V3Band b=v3Band(p.h,y);
+         Buf above=strip[k&1],next=strip[~k&1],whole=rgb,band=part;
+@@ -92,17 +96,18 @@ static int v3Run(id<MTLCommandQueue> queue,Pipes *ps,NSString *name,Params p,NSA
+             if(b.y+b.core<b.top+b.rows)rows(whole,b.y+b.core-kV3Pad,next,0,kV3Pad,e);
+         }))return NO;
+         Params level[5]={p};level[0].h=b.rows;level[0].level=0;
+-        if(!execute(@"v3Seed",level[0],@[part,weights],p.w,b.rows))return NO;
++        if(n.modern){level[0].hdr=2;level[0].nr=sr?.5f:1.f;} // bands only, never used in RAW or video; 3: v3RGB and v3SR
++        if(!execute(@"v3Seed",level[0],@[part,weights],p.w,b.rows,pace))return NO;
+         for(int i=0;i<4;i++){
+             Params q=level[i];q.level=i;
+             level[i+1]=q;level[i+1].w=(q.w+1)/2;level[i+1].h=(q.h+1)/2;
+-            if(!execute(@"v3Down",q,@[part,weights,nodes[i]?:part,nodes[i+1]],level[i+1].w,level[i+1].h))return NO;
++            if(!execute(@"v3Down",q,@[part,weights,nodes[i]?:part,nodes[i+1]],level[i+1].w,level[i+1].h,pace+1+i))return NO;
+         }
+         for(int i=4;i>=1;--i){
+             Params q=level[i];q.level=i;
+-            if(!execute(@"v3Up",q,@[nodes[i],i==4?nodes[i]:nodes[i+1]],q.w,q.h))return NO;
++            if(!execute(@"v3Up",q,@[nodes[i],i==4?nodes[i]:nodes[i+1]],q.w,q.h,pace+4+i))return NO;
+         }
+-        if(!execute(@"v3Finish",level[0],@[part,weights,nodes[1],lut],p.w,b.rows))return NO;
++        if(!execute(@"v3Finish",level[0],@[part,weights,nodes[1],lut],p.w,b.rows,pace+9))return NO;
+         if(!blit(whole,^(id<MTLBlitCommandEncoder> e){rows(band,b.skip,whole,b.y,b.core,e);}))return NO;
+     }
+     }

@@ -1,0 +1,106 @@
+schema_version = 1
+
+[board]
+name = "pdx234"
+soc = "SM8550"
+os_profile = "ios-27.0.1-24A446-iphone14"
+snapshot = "v3-16k-b4r8"
+verified_date = "2026-12-30"
+
+[[area]]
+id = "cpu-smp-16k"
+status = "working"
+components = ["ArmCpu", "Xnu16K"]
+summary = "SM8550 8-core native 16 KiB CPU page tables (hw.pagesize=16384, hw.physicalcpu=8). Secondary bring-up hardened with CPACR_EL1 isb sy and 16K bootstrap_pagetables/CpuDataEntries cache cleans."
+evidence = "5/5 cold boots (R29-R33): cpu1..7 step=7 fail=0; 15-minute regression stable."
+
+[[area]]
+id = "gpu-native-metal"
+status = "working"
+components = ["Adreno740", "NativeMetal"]
+summary = "Adreno 740 with 4 KiB GPU/SMMU hybrid mapping and scattered GMU iCache aperture (PDX_GMU_SCATTER, 1013-1022 spans) over NativeMetal 19d7e70 + local patch."
+evidence = "R29-R33 + 897 s regression: GpuPowerProbe stage=97 failures=0, GPU jobs=33367, hangs/restarts/faults=0."
+
+[[area]]
+id = "display-dpu4"
+status = "working"
+components = ["GopFramebuffer", "SonyDsi", "DPU4"]
+summary = "120 Hz dual-DSI command-mode OLED, DPU4 4-layer scanout, UBWC 2.0, hardware TE, backlight control, and physical sleep/wake recovery."
+evidence = "897 s regression: DPU4 abi=2 layers=4 ubwc=2 flips=22784 fault=0 errors=0 underrun=0, TE 120/120, 2x physical sleep/wake passed."
+
+[[area]]
+id = "video-vpu"
+status = "working"
+components = ["QcomIris", "pdxvpu", "UniXNUVideo"]
+summary = "Iris3 hardware video decode and encode with retained boot_version reporting after idle power-down."
+evidence = "5/5 cold boots boot_version non-empty; 1080p30 encode + Photos hardware decode playback fault=0 poison=0 broken=0."
+
+[[area]]
+id = "camera"
+status = "working"
+components = ["pdxcam", "UniXNUCam"]
+summary = "Userspace FigCapture injection library (UniXNUCam) driving native sensor capture and 1080p30 video recording."
+evidence = "Zero cameracaptured crashes; still photo and 1080p30 MOV saved to persistent 48 GiB APFS Data."
+
+[[area]]
+id = "baseband-ims-esim"
+status = "working"
+components = ["pdxpower", "UniXNUBB"]
+summary = "Dual-SIM 5G SA + LTE + explicit mux2 pdp_ip1 IMS IPv6/ESP + eUICC profile handling (B4r8)."
+evidence = "5/5 cold boots: auto126 st=7 err=0/0, pdp1Up=1 pdp1V6=1 P-CSCF=2 bidirectional ESP, s1=NR/1 s2=LTE/1, bridge stop=0."
+
+[[area]]
+id = "wifi7"
+status = "working"
+components = ["Ath12kWifi", "drivers/wifi"]
+summary = "Qualcomm WCN7850 PCIe Wi-Fi 7 (2.4/5 GHz), known-frequency scan cache, Apple80211 LQM event reporting."
+evidence = "Auto-reconnect, wifi_nw state=6 err=0, 0 stalls / 0 refused / 0 peer_id 0 errors under Safari reload tests."
+
+[[area]]
+id = "bluetooth"
+status = "working"
+components = ["pdxbt", "QcaBluetooth"]
+summary = "WCN7850 SE14 UART HCI transport, live scanning, and paired device retention."
+evidence = "kern.pdx_bt mode=3 phase=9 error=0 healthy=1; live scan RX/TX/IRQ counters active."
+
+[[area]]
+id = "audio"
+status = "working"
+components = ["pdxaudio", "ShengAudio", "NativeIOA2Audio"]
+summary = "Dual CS35L45 speaker amplifiers and LPASS bottom DMIC1 (+24 dB default gain) via CoreAudio HAL."
+evidence = "AUDIO rc=0 st=60 err=0 i2cfail=0 underrun=0; tone preview advances PCM writes/peaks. Physical ear audition pending."
+
+[[area]]
+id = "haptics"
+status = "partial"
+components = ["pdxhap"]
+summary = "CS40L25A firmware loads cleanly (id=40a25a rev=b1 state=cb/cb waves=14/14) and includes the 1147dda GENI polling fix. During the low-battery regression, a 3493 mV transient sample tripped the driver's <3500 mV powerGate safety lock (hold=3, phase=5, reason=16, low=1)."
+evidence = "Hardware error-free (hw=0, failStep=0, pf=0); charged-battery (>=30% / >=3800 mV) tactile audition retest pending."
+
+[[area]]
+id = "fingerprint"
+status = "working"
+components = ["pdxpower/F1-F3", "UniXNUFP", "libBKDM1"]
+summary = "Side EgisTec ET713 Touch ID bridge daemon, TA autoload, RAM-shadowed RPMB (zero writes), and BiometricKit integration."
+evidence = "FP_F1/F2 ready=1 init=1 autoload=ok ta_ret=0 deny_wr=0 RPMB +0; physical press test pending in-person."
+
+[[area]]
+id = "storage-persist"
+status = "working"
+components = ["NativeUfs", "ufs_v2", "m2"]
+summary = "Native UFS root and 48 GiB persistent APFS Data volume with SPMI 16K page alignment."
+evidence = "PERSIST mode=2 state=2 hdr=0 ready=1 err=0 poisoned=0; cross-reboot photos retained."
+
+[[area]]
+id = "power-battery-rtc"
+status = "working"
+components = ["pdxpower", "pdxrtc"]
+summary = "ADSP battery telemetry, RPMh regulator control, and monotonic read-only RTC."
+evidence = "adsp st=13 err=0 to_err=0; kern.pdx_rtc valid=1 writes=0 delta matches uptime."
+
+[[area]]
+id = "known-issues"
+status = "partial"
+components = ["MobileSafari", "CS40L25A"]
+summary = "Two non-fatal P2 observations audited offline: (1) MobileSafari ExcUserFault bug_type=308 confirmed benign Apple internal +[WebView initialize] WebKit1 notice (no fix needed); (2) CS40L25A haptics tripped <3500 mV battery powerGate during low-battery regression (1147dda already included, pending charged-battery recheck)."
+evidence = "No P0/P1 regressions across R29-R33 cold boots or 897 s regression."

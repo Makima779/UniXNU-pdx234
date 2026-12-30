@@ -1,0 +1,86 @@
+--- a/sysfix/PdxHotCdh.c
++++ b/sysfix/PdxHotCdh.c
+@@ -8,6 +8,8 @@
+ #include <sys/systm.h>
+ #include <sys/sysctl.h>
+ #include <sys/kauth.h>
++#include <sys/mount.h>
++#include <sys/vnode.h>
+ #include <kern/locks.h>
+ #include <string.h>
+ #include "PdxHotCdhCore.h"
+@@ -51,17 +53,52 @@
+ 	return pdx_hot_format(&copy, out);
+ }
+ 
++/* Makes a replaced file visible through the boot overlays on /usr/lib and /usr/libexec.
++ *
++ * bindfs creates its vnode with the name, so vnode_create_ext() enters it in the name cache of the overlay directory. A rename or
++ * unlink in the Data directory below purges only the names of the volume it happened on; the overlay keeps answering with the vnode
++ * of the replaced file, and holds a use count on it. Purging the one overlay vnode sends the next lookup down again. The recycle
++ * mark drops the reference on the old file as soon as nobody runs or maps it; a process that still does keeps its own file.
++ * No lock is held here. A name that leads anywhere but to a regular file of a bindfs mount is left alone. */
++static __attribute__((noinline)) int
++pdx_hot_flush(const char *path)
++{
++	vnode_t vp = NULLVP;
++	char fs[MFSNAMELEN];
++	if (strncmp(path, "/usr/lib/", 9) && strncmp(path, "/usr/libexec/", 13)) {
++		return EINVAL;
++	}
++	int error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
++	if (error) {
++		return error == ENOENT ? 0 : error;
++	}
++	vnode_vfsname(vp, fs);
++	if (vnode_isreg(vp) && !strncmp(fs, "bindfs", sizeof(fs))) {
++		cache_purge(vp);
++		vnode_recycle(vp);
++	}
++	vnode_put(vp);
++	return 0;
++}
++
++static __attribute__((noinline)) int
++pdx_hot_out(struct sysctl_req *req)
++{
++	char text[PDX_HOTCDH_TEXT];
++	unsigned n = pdx_hot_list(text);
++	return SYSCTL_OUT(req, text, n + 1);
++}
++
+ static int
+ pdx_hot_sysctl SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(oidp, arg1, arg2)
+-	char text[PDX_HOTCDH_TEXT];
+-	char cmd[48];
++	char cmd[256];
++	unsigned n;
+ 	if (!kauth_cred_issuser(kauth_cred_get())) {
+ 		return EPERM;
+ 	}
+-	unsigned n = pdx_hot_list(text);
+-	int error = SYSCTL_OUT(req, text, n + 1);
++	int error = pdx_hot_out(req);
+ 	if (error || !req->newptr) {
+ 		return error;
+ 	}
+@@ -76,12 +113,16 @@
+ 	while (n && (cmd[n - 1] == 0 || cmd[n - 1] == '\n')) {
+ 		n--;
+ 	}
++	if (n > 6 && !strncmp(cmd, "flush:", 6)) {
++		cmd[n] = 0;
++		return pdx_hot_flush(cmd + 6);
++	}
+ 	return pdx_hot_change(cmd, n);
+ }
+ 
+ SYSCTL_PROC(_debug, OID_AUTO, pdx_hotload,
+     CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, NULL, 0,
+-    pdx_hot_sysctl, "A", "Development code hashes: add:<40 hex>, del:<40 hex>, clear");
++    pdx_hot_sysctl, "A", "Development code hashes: add:<40 hex>, del:<40 hex>, clear, flush:<path>");
+ 
+ /* Port 27027: HOTCDH LIST | ADD <40 hex> | DEL <40 hex> | CLEAR. Returns the length of the answer. */
+ int

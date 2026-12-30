@@ -1,0 +1,2 @@
+S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd32; O=${PDX_WORK_ROOT}/nm-heal8-perf-hotd32/out; cd $S/tests
+for k in "O2:" "asan:-fsanitize=address,undefined -fno-sanitize-recover=all" "tsan:-fsanitize=thread"; do (clang-21 -std=gnu17 -Wall -Wextra -Werror -O2 -g ${k#*:} -Istub -pthread hotcdh_test.c -o $O/hotcdh-${k%%:*} && $O/hotcdh-${k%%:*} | sed "s/^/${k%%:*}: /"; r=${PIPESTATUS[0]}; echo "${k%%:*} rc=$r"; exit $r) & p="$p $!"; done; r=0; for q in $p; do wait $q || r=1; done; exit $r

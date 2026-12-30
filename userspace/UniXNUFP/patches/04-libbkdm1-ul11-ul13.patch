@@ -1,0 +1,191 @@
+diff --git a/libBKDM1.m b/libBKDM1.m
+index 3e3de76..858451f 100755
+--- a/libBKDM1.m
++++ b/libBKDM1.m
+@@ -99,6 +99,29 @@ enum {
+ /* Verified BKDevice deviceLockoutState bitmask: bit 3 (0x08) + bit 9 (0x200)
+  * Maps to BKLockoutStateUnlocked (1) and BKExtendedLockoutStateNone (0). */
+ static const long long kBKDeviceLockoutUnlocked = 0x208LL;
++/* 24A446 BKDevice: bit 4 -> state 2. Keep bit 9, clear bit 3. */
++static const long long kBKDeviceLockoutLimited = 0x210LL;
++enum { kFpQueryLockout = 9 };
++typedef struct { uint32_t seconds, failures; } FpLockoutInfo;
++_Static_assert((int)kFpSelCount == (int)kFpQueryLockout, "selector collision");
++_Static_assert(sizeof(FpLockoutInfo) == 8 && _Alignof(FpLockoutInfo) == 4 &&
++               offsetof(FpLockoutInfo, failures) == 4, "lockout ABI");
++_Static_assert(sizeof(FpRcRsp) == 12 && _Alignof(FpRcRsp) == 4, "v2 ABI");
++
++typedef struct { int32_t rc; uint32_t listenState, opGen, seconds; } FpTimedMatchRsp;
++_Static_assert(sizeof(FpTimedMatchRsp) == 16 && _Alignof(FpTimedMatchRsp) == 4 &&
++               offsetof(FpTimedMatchRsp, seconds) == 12 && offsetof(FpTimedMatchRsp, opGen) == 8 &&
++               offsetof(FpTimedMatchRsp, listenState) == 4, "timed match ABI");
++
++static int bkdm_read_lockout(io_connect_t conn, FpLockoutInfo *out) {
++    if (!conn) return ENODEV;
++    size_t size = sizeof(*out);
++    kern_return_t kr = IOConnectCallStructMethod(conn, kFpQueryLockout, NULL, 0, out, &size);
++    if (kr == kIOReturnUnsupported) return ENOTSUP;
++    if (kr != KERN_SUCCESS || size != sizeof(*out) || out->seconds > 60U ||
++        out->failures > 5U || ((out->seconds != 0U) != (out->failures == 5U))) return EIO;
++    return 0;
++}
+ 
+ /* Verified BKDevice biometryAvailability deviceInfo values */
+ static const long long kBKDeviceAvailReady       = 1LL;
+@@ -976,11 +999,12 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+         forUnlock ? (uint32_t)kFpMatchModeLockscreen : (uint32_t)kFpMatchModeApp,
+         newGen
+     };
+-    FpRcRsp rsp = { -1, kFpListenFailed, 0U };
++    FpTimedMatchRsp rsp = { -1, kFpListenFailed, 0U, 0U };
+     size_t outSz = sizeof(rsp);
+     kern_return_t kr = IOConnectCallStructMethod(conn, kFpSelStartMatch, &req, sizeof(req), &rsp, &outSz);
+     int err = 0;
+-    if (kr != KERN_SUCCESS || outSz != sizeof(rsp)) {
++    if (kr != KERN_SUCCESS || outSz != sizeof(rsp) ||
++            (rsp.rc == -EAGAIN && (!rsp.seconds || rsp.seconds > 60U))) {
+         err = EIO;
+     } else if (rsp.rc != 0 || rsp.listenState == kFpListenFailed) {
+         err = rsp.rc ? bkdm_posix_err_from_rc(rsp.rc) : EIO;
+@@ -1298,6 +1322,12 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+                     opCompletedNow = YES;
+                 }
+                 matchCompletedNow = YES;
++            } else if (evt->type == kFpEvtNoMatch && (int32_t)evt->code == -EAGAIN) {
++                /* Kernel ends verification on lift, including continuous matches. */
++                _lastMatchCompletedGen = evGen;
++                _lastMatchCompletedKey = [ownerKey copy];
++                [self clearActiveOpLocked];
++                matchCompletedNow = YES;
+             } else if (evt->type == kFpEvtEnrollComplete || evt->type == kFpEvtError) {
+                 [self clearActiveOpLocked];
+                 opCompletedNow = YES;
+@@ -1319,6 +1349,12 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+     }
+     os_unfair_lock_unlock(&_lock);
+ 
++    FpLockoutInfo lockout = {};
++    int lockError = 0;
++    if (evt->type == kFpEvtMatch || evt->type == kFpEvtNoMatch)
++        lockError = bkdm_read_lockout(diag6, &lockout);
++    const long long mask = lockError ? 0 :
++        (lockout.seconds ? kBKDeviceLockoutLimited : kBKDeviceLockoutUnlocked);
+     if (diag6 && (evt->type==kFpEvtMatch || evt->type==kFpEvtNoMatch)) {
+         FpUiTrace6 d={2,(uint32_t)evt->seq,evt->type,(targets.count?1U:0U)|(matchFilterMismatch?2U:0U)};
+         (void)IOConnectCallStructMethod(diag6,kFpSelUiTrace,&d,sizeof(d),NULL,NULL);
+@@ -1330,6 +1366,10 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+         id<BiometricKitDelegateXpcProtocol> proxy = [xpc remoteObjectProxy];
+         if (!proxy) continue;
+ 
++        if (lockError) {
++            [proxy statusMessage:kBKStatusOpFailed details:@{} client:cid];
++            continue;
++        }
+         switch (evt->type) {
+             case kFpEvtWotTouch:
+                 [proxy statusMessage:kBKStatusFingerOn details:@{} client:cid];
+@@ -1347,7 +1387,8 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+                 }
+                 if (matchFilterMismatch) {
+                     NSDictionary *noMatchDetails = @{
+-                        @"BKMatchDetailLockoutState"    : @(kBKDeviceLockoutUnlocked),
++                        @"BKMatchDetailLockoutState"    : @(mask),
++                        @"PDXLockoutRemainingSeconds"   : @(lockout.seconds),
+                         @"BKMatchDetailUnlocked"        : @(NO),
+                         @"BKMatchDetailCredentialAdded" : @(NO),
+                         @"BKMatchDetailResultIgnored"   : @(NO),
+@@ -1360,7 +1401,8 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+                 }
+                 id ident = bkdm_make_identity(evt->fid, uid, dbUuid, alias);
+                 NSDictionary *details = @{
+-                    @"BKMatchDetailLockoutState"    : @(kBKDeviceLockoutUnlocked),
++                    @"BKMatchDetailLockoutState"    : @(mask),
++                    @"PDXLockoutRemainingSeconds"   : @(lockout.seconds),
+                     @"BKMatchDetailUnlocked"        : @(YES),
+                     @"BKMatchDetailCredentialAdded" : @(NO),
+                     @"BKMatchDetailResultIgnored"   : @(NO),
+@@ -1383,12 +1425,15 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+             }
+             case kFpEvtNoMatch: {
+                 NSDictionary *details = @{
+-                    @"BKMatchDetailLockoutState"    : @(kBKDeviceLockoutUnlocked),
++                    @"BKMatchDetailLockoutState"    : @(mask),
++                    @"PDXLockoutRemainingSeconds"   : @(lockout.seconds),
+                     @"BKMatchDetailUnlocked"        : @(NO),
+                     @"BKMatchDetailCredentialAdded" : @(NO),
+                     @"BKMatchDetailResultIgnored"   : @(NO),
+                 };
+                 [proxy matchResult:nil details:details client:cid];
++                if (matchCompletedNow)
++                    [proxy statusMessage:kBKStatusOpCompleted details:@{} client:cid];
+                 break;
+             }
+             case kFpEvtEnrollProgress: {
+@@ -1743,7 +1788,13 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+ 
+ - (void)getBioLockoutStateForUser:(unsigned int)user client:(unsigned long long)client replyBlock:(void (^)(int, long long))reply {
+     (void)user; (void)client;
+-    if (reply) reply(0, kBKDeviceLockoutUnlocked);
++    os_unfair_lock_lock(&_lock);
++    io_connect_t conn = [self ensureKernelOpenLocked] ? _fpConn : IO_OBJECT_NULL;
++    os_unfair_lock_unlock(&_lock);
++    FpLockoutInfo state = {};
++    int err = bkdm_read_lockout(conn, &state);
++    /* The XPC reply carries a device mask only. Seconds travel in match details. */
++    if (reply) reply(err, err ? 0 : (state.seconds ? kBKDeviceLockoutLimited : kBKDeviceLockoutUnlocked));
+ }
+ 
+ - (void)getSensorInfo:(unsigned long long)client replyBlock:(void (^)(NSData *))reply {
+@@ -2104,6 +2155,7 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+         if (stopGen != 0U) {
+             rc = [self stopKernelOpOnOpQueue:stopGen notifyOwnerKey:nil];
+         }
++        if (stopGen != 0U && rc == 0) (void)[self maybeArmBackgroundFdetOnOpQueue];
+         if (reply) reply(rc);
+     });
+ }
+@@ -2193,11 +2245,12 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+             forUnlock ? (uint32_t)kFpMatchModeLockscreen : (uint32_t)kFpMatchModeApp,
+             newGen
+         };
+-        FpRcRsp rsp = { -1, kFpListenFailed, 0U };
++        FpTimedMatchRsp rsp = { -1, kFpListenFailed, 0U, 0U };
+         size_t outSz = sizeof(rsp);
+         kern_return_t kr = IOConnectCallStructMethod(conn, kFpSelStartMatch, &req, sizeof(req), &rsp, &outSz);
+         int err = 0;
+-        if (kr != KERN_SUCCESS || outSz != sizeof(rsp)) {
++        if (kr != KERN_SUCCESS || outSz != sizeof(rsp) ||
++            (rsp.rc == -EAGAIN && (!rsp.seconds || rsp.seconds > 60U))) {
+             err = EIO;
+         } else if (rsp.rc != 0 || rsp.listenState == kFpListenFailed) {
+             err = rsp.rc ? bkdm_posix_err_from_rc(rsp.rc) : EIO;
+@@ -2244,6 +2297,7 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+         if (oldGen != 0U) {
+             int serr = [self stopKernelOpOnOpQueue:oldGen notifyOwnerKey:oldOwner];
+             if (serr != 0) {
++                (void)[self maybeArmBackgroundFdetOnOpQueue];
+                 if (reply) reply(serr);
+                 return;
+             }
+@@ -2255,11 +2309,13 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+         PdxBKClientRecord *rec = self->_clients[ck];
+         if (!ok || conn == IO_OBJECT_NULL) {
+             os_unfair_lock_unlock(&self->_lock);
++            (void)[self maybeArmBackgroundFdetOnOpQueue];
+             if (reply) reply(ENODEV);
+             return;
+         }
+         if (!rec) {
+             os_unfair_lock_unlock(&self->_lock);
++            (void)[self maybeArmBackgroundFdetOnOpQueue];
+             if (reply) reply(EINVAL);
+             return;
+         }
+@@ -2308,6 +2364,7 @@ static void bkdm_service_matched_cb(void *refCon, io_iterator_t iterator) {
+         if (err == ECANCELED) {
+             (void)[self stopKernelOpOnOpQueue:newGen notifyOwnerKey:nil];
+         }
++        if (err) (void)[self maybeArmBackgroundFdetOnOpQueue];
+         if (reply) reply(err);
+     });
+ }

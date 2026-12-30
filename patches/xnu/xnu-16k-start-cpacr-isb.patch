@@ -1,0 +1,10 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -786,6 +786,7 @@
+ 	// Enable NEON
+ 	mov		x0, #(CPACR_FPEN_ENABLE)
+ 	msr		CPACR_EL1, x0
++	isb		sy
+ #endif
+ 
+ 	// Clear thread pointer

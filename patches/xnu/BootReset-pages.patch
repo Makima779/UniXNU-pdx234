@@ -1,0 +1,56 @@
+--- a/BootReset.c
++++ b/BootReset.c
+@@ -64,16 +64,22 @@
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
+ static volatile uint32_t *map(uint64_t phys, uint64_t size) {return (volatile uint32_t *)ml_io_map_unmappable((vm_offset_t)phys, (vm_size_t)size, 7);}
+
++static uint64_t boot_reset_page_round(uint64_t size) {
++  const uint64_t mask = (uint64_t)PAGE_SIZE - 1;
++  return (size + mask) & ~mask;
++}
++
+ struct reset_maps {
+   struct br_arbiter a;
+   struct br_found f;
+   volatile uint32_t *obs, *chn;
+-  uint64_t obs_size, chn_size;
++  volatile uint32_t *cnfg_map;
++  uint64_t core_size, cnfg_size, obs_size, chn_size;
+   int find;   // br_find's result, -1 before it ran
+ };
+ static void unmap_all(struct reset_maps *m) {
+-  if (m->a.core) ml_io_unmap((vm_offset_t)m->a.core, SpmiCoreSize);
+-  if (m->a.cnfg) ml_io_unmap((vm_offset_t)m->a.cnfg, SpmiCnfgSize);
++  if (m->a.core) ml_io_unmap((vm_offset_t)m->a.core, m->core_size);
++  if (m->cnfg_map) ml_io_unmap((vm_offset_t)m->cnfg_map, m->cnfg_size);
+   if (m->obs) ml_io_unmap((vm_offset_t)m->obs, (vm_size_t)m->obs_size);
+   if (m->chn) ml_io_unmap((vm_offset_t)m->chn, (vm_size_t)m->chn_size);
+   memset(m, 0, sizeof *m);
+@@ -83,16 +89,22 @@
+   memset(m, 0, sizeof *m);
+   m->find = -1;
+   m->a.ee = 0;   // qcom,ee = <0>
+-  m->a.core = map(SpmiCore, SpmiCoreSize);
+-  m->a.cnfg = map(SpmiCnfg, SpmiCnfgSize);
+-  if (!m->a.core || !m->a.cnfg) return 1;
++  const uint64_t mask = (uint64_t)PAGE_SIZE - 1;
++  const uint64_t cnfg_base = SpmiCnfg & ~mask;
++  const uint64_t cnfg_off = SpmiCnfg & mask;
++  m->core_size = boot_reset_page_round(SpmiCoreSize);
++  m->cnfg_size = boot_reset_page_round(cnfg_off + SpmiCnfgSize);
++  m->a.core = map(SpmiCore, m->core_size);
++  m->cnfg_map = map(cnfg_base, m->cnfg_size);
++  if (!m->a.core || !m->cnfg_map) return 1;
++  m->a.cnfg = (volatile uint32_t *)((volatile uint8_t *)m->cnfg_map + cnfg_off);
+   m->find = br_find(&m->a, &m->f);
+   if (m->find) return 2;
+-  m->obs_size = ((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1) + 0xfff) & ~0xfffull;
++  m->obs_size = boot_reset_page_round((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1));
+   m->obs = map(SpmiObsrvr, m->obs_size);
+   if (!m->obs) return 3;
+   if (want_write) {
+-    m->chn_size = (uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1);
++    m->chn_size = boot_reset_page_round((uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1));
+     m->chn = map(SpmiChnls, m->chn_size);
+     if (!m->chn) return 4;
+   }

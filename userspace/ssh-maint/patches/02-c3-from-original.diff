@@ -1,0 +1,251 @@
+--- a/tools/entry.c
++++ b/tools/entry.c
+@@ -22,6 +22,7 @@
+ #endif
+ #ifdef __APPLE__
+ #define OVERLAY "/private/var/ngpu/display-bin"
++#define VISIBLE "/usr/libexec"
+ #endif
+ #define BIN ROOT "/bin/"
+ static const char *links[]={
+@@ -32,17 +33,46 @@
+  if(getuid()||lstat(ROOT,&s)||!S_ISDIR(s.st_mode)||s.st_uid||(s.st_mode&077)||
+     lstat(ROOT "/bin",&s)||!S_ISDIR(s.st_mode)||s.st_uid||(s.st_mode&022)||chdir(ROOT "/bin"))return 2;
+ #ifdef OVERLAY
+- const char *staged[]={"pdx-ssh-dropbear","pdx-ssh-sftp","pdx-diag-ssh"};
++ const char *staged[]={"pdx-ssh-dropbear","pdx-ssh-sftp","pdx-ssh-shbox"};
+  const char *names[]={"dropbearmulti","sftp-server","pdx-shbox"};
+- for(int i=0;i<3;i++){
+-  char src[1024];
+-  snprintf(src,sizeof src,"%s/%s",OVERLAY,staged[i]);
+-  if(!lstat(names[i],&s)){
+-   if(!S_ISREG(s.st_mode)||s.st_uid||unlink(names[i]))return 10;
+-  }else if(errno!=ENOENT)return 11;
+-  if(!remove_all&&(lstat(src,&s)||!S_ISREG(s.st_mode)||s.st_uid||(s.st_mode&022)||link(src,names[i])))return 12;
++ enum { N=3+sizeof(links)/sizeof(*links)-1 };
++ char prev[N][24],tmp[N][24],target[128];
++ int saved[N]={0},done=0;
++ for(int i=0;i<N;i++){
++  const char *name=i<3?names[i]:links[i-3];
++  snprintf(prev[i],24,".old-%d",i);
++  snprintf(tmp[i],24,".new-%d",i);
++  if(!lstat(prev[i],&s)||errno!=ENOENT||!lstat(tmp[i],&s)||errno!=ENOENT)return 10;
++  if(!lstat(name,&s)){
++   if(s.st_uid||(!S_ISLNK(s.st_mode)&&!(i<3&&S_ISREG(s.st_mode)&&!(s.st_mode&022))))return 11;
++   saved[i]=1;
++  }else if(errno!=ENOENT)return 12;
++  if(!remove_all&&i<3){
++   snprintf(target,sizeof target,"%s/%s",OVERLAY,staged[i]);
++   if(lstat(target,&s)||!S_ISREG(s.st_mode)||s.st_uid||(s.st_mode&07777)!=0755)return 13;
++  }
+  }
+-#endif
++ for(int i=0;i<N;i++){
++  const char *name=i<3?names[i]:links[i-3];
++  if(saved[i]&&rename(name,prev[i]))goto undo;
++  done=i+1;
++  if(remove_all)continue;
++  if(i<3)snprintf(target,sizeof target,"%s/%s",VISIBLE,staged[i]);
++  else strcpy(target,i<7?"dropbearmulti":"pdx-shbox");
++  if(symlink(target,tmp[i])||rename(tmp[i],name))goto undo;
++ }
++ for(int i=0;i<N;i++)if(saved[i]&&unlink(prev[i]))return 14;
++ return 0;
++undo:
++ while(done){
++  int i=--done;
++  const char *name=i<3?names[i]:links[i-3];
++  unlink(tmp[i]);
++  if(saved[i]){if(rename(prev[i],name))return 16;}
++  else unlink(name);
++ }
++ return 15;
++#else
+  for(int i=0;links[i];i++){
+   const char *name=links[i],*target=i<4?"dropbearmulti":"pdx-shbox";
+   if(!lstat(name,&s)){
+@@ -50,6 +80,7 @@
+   }else if(errno!=ENOENT)return 4;
+   if(!remove_all&&symlink(target,name))return 5;
+  }
++#endif
+  return 0;
+ }
+ #ifdef __APPLE__
+@@ -74,7 +105,7 @@
+  if(argc<1)return 2;
+  char *n=strrchr(argv[0],'/');n=n?n+1:argv[0];
+  if(!strcmp(n,"sh")||!strcmp(n,"-sh"))return dash_main(argc,argv);
+- if(!strcmp(n,"pdx-diag-ssh")){
++ if(!strcmp(n,"pdx-diag-ssh-maint")){
+   if(argc!=2)return 2;
+   if(!strcmp(argv[1],"links"))return setup(0);
+   if(!strcmp(argv[1],"unlink"))return setup(1);
+--- a/host/ssh_admin.py
++++ b/host/ssh_admin.py
+@@ -12,10 +12,11 @@
+ BASE = '/private/var/ngpu/ssh'
+ BIN = BASE+'/bin'
+ STAGE = '/private/var/ngpu/display-bin/'
++SEEN = '/usr/libexec/'
+ OFF = '/private/var/tmp/pdx_ssh_off'
+ LOCK = '/private/var/tmp/pdx_ssh_deploy.lock'
+ AUTH, HOST, WIFI, PID = [BASE+'/'+n for n in ('authorized_keys','host_ed25519.key','wifi_enable','pid')]
+-FILES = {'dropbearmulti':'pdx-ssh-dropbear','sftp-server':'pdx-ssh-sftp','pdx-shbox':'pdx-diag-ssh'}
++FILES = {'dropbearmulti':'pdx-ssh-dropbear','sftp-server':'pdx-ssh-sftp','pdx-shbox':'pdx-ssh-shbox'}
+ LINKS = {n:('dropbearmulti' if i<4 else 'pdx-shbox') for i,n in enumerate(
+     re.findall(r'^"([a-z0-9_-]+)",$',(TOP/'logs/links.txt').read_text(),re.M))}
+ MARK = b'pdx-ssh-admin-v1 stopped\n'
+@@ -100,11 +101,23 @@
+         if self.stat(path):self.h.json(self.op.FS_RM,path=path)
+ 
+     def run(self,action):
+-        out=io.StringIO()
+-        with contextlib.redirect_stdout(out):
+-            rc=self.ctl.do_run(self.h,SimpleNamespace(tool='pdx-diag-ssh',argv=[action],seconds=18))
+-        m=re.search(r'exit=(-?\d+) sig=(\d+) late=(\d+)',out.getvalue())
+-        require(rc==0 and m and m.groups()==('0','0','0'),'RUN '+action+' failed '+(m[0] if m else '(no receipt)'))
++        # hotd 3.2 accepts only diagnostic names for administrative operations.
++        tool='pdx-diag-ssh-maint'
++        path=STAGE+tool
++        data,digest,cd=self.img['pdx-shbox']
++        require(path not in self.hotlist()[0] and not any(self.stat(x) for x in
++                (path,path+'.orig',SEEN+tool)),'Management alias collision')
++        result=self.put(path,data,True,True)
++        try:
++            self.visible(path,result,digest)
++            require(result.get('cdhash')==cd,'Helper identity mismatch')
++            out=io.StringIO()
++            with contextlib.redirect_stdout(out):
++                rc=self.ctl.do_run(self.h,SimpleNamespace(tool=tool,argv=[action],seconds=18))
++            m=re.search(r'exit=(-?\d+) sig=(\d+) late=(\d+)',out.getvalue())
++            require(rc==0 and m and m.groups()==('0','0','0'),'RUN '+action+' failed')
++        finally:
++            self.visible(path,self.h.json(self.op.HOTREVERT,path=path),None)
+ 
+     def marker(self):
+         v=self.stat(OFF)
+@@ -171,17 +184,32 @@
+         if self.stat(OWN):
+             self.safe_file(OWN)
+             require(self.stat(OWN,True)['sha256']==sha(OWNER),'Unrecognized ownership record')
+-        else:
+-            # Migration only for a complete previous installation with these exact images.
+-            for n,(_,digest,_) in self.img.items():
+-                prev=self.stat(BIN+'/'+n,True)
+-                require(prev and prev.get('sha256')==digest,'Not a managed installation')
++        elif not self.stat(BIN):
++            raise Refusal('No managed tree')
+         for p in (HOST,AUTH,WIFI,PID):self.safe_file(p)
+         if self.stat(BIN):
+-            for n,v in self.ls(BIN).items():
+-                if n in LINKS:require(v['type']=='link' and v.get('target')==LINKS[n] and v['uid']==0,'Unexpected symlink: '+n)
+-                elif n in FILES:require(v['type']=='file' and v['uid']==0 and self.stat(BIN+'/'+n,True)['sha256']==self.img[n][1],'Unexpected file: '+n)
+-                else:raise Refusal('Unmanaged file in SSH bin; no removal')
++            files=self.ls(BIN)
++            legacy=0
++            for n,v in files.items():
++                if n in LINKS:
++                    require(v['type']=='link' and v.get('target')==LINKS[n] and v['uid']==0,'Unexpected symlink: '+n)
++                elif n in FILES:
++                    if v['type']=='link' and v.get('target')==SEEN+FILES[n] and v['uid']==0:continue
++                    stage='pdx-diag-ssh' if n=='pdx-shbox' else FILES[n]
++                    old=self.stat(STAGE+stage,True)
++                    expected=self.img[n][1] if n!='pdx-shbox' else (
++                        '083bc2e8ad99f076b6a2d0005158853da1c6e43dd7c4f16699a5d8918ca011f5'
++                        if v['type']=='file' else '193fdb8fa236efd0c985a47cfffd0158b430c49c1fb4ff452b529e13ae0b39d8')
++                    require(old and old['type']=='file' and old['uid']==v['uid']==0 and old['mode']=='0755'
++                            and old.get('sha256')==expected,'Foreign legacy image')
++                    if v['type']=='file':
++                        require(v['ino']==old['ino'] and v['mode']=='0755' and old['nlink']==2,'Bad legacy inode')
++                        legacy+=1
++                    else:require(n=='pdx-shbox' and v['type']=='link' and v.get('target')==SEEN+stage,'Foreign link')
++                else:raise Refusal('Unmanaged file in SSH bin')
++            require(legacy in (0,3),'Mixed legacy layout')
++            if legacy or not self.stat(OWN):
++                require(set(files)==set(FILES)|set(LINKS) and (legacy or self.stat(OWN)),'Incomplete legacy layout')
+         require(set(self.ls(BASE))<={'bin','authorized_keys','host_ed25519.key','wifi_enable','pid','.pdx-ssh-managed'},
+                 'Unmanaged files under SSH root; no recursive deletion')
+ 
+@@ -213,6 +241,9 @@
+             path=STAGE+stage
+             data,digest,cd=self.img[n]
+             r=rows.get(path,{})
++            if static and not r and self.stat(path):
++                require(self.same_overlay(stage,digest),'Existing static overlay not visible')
++                continue
+             if (r.get('state')=='active' and (static or r.get('slot')) and
+                     self.same_overlay(stage,digest)):
+                 continue
+@@ -224,11 +255,12 @@
+         rows,_=self.hotlist()
+         for n,stage in FILES.items():
+             ent=rows.get(STAGE+stage,{})
++            if static and not ent and self.same_overlay(stage,self.img[n][1]):continue
+             require(ent.get('state')=='active' and ent.get('cdhash')==self.img[n][2] and (static or ent['slot']),
+                     'Missing active record or slot: '+stage)
+         files=self.ls(BIN)
+         if set(files)!=set(FILES)|set(LINKS) or any(
+-                files[n]['ino']!=self.stat(STAGE+stage)['ino'] for n,stage in FILES.items()):
++                files[n].get('target')!=SEEN+stage for n,stage in FILES.items()):
+             self.run('links')
+         self.verify_links()
+ 
+@@ -237,8 +269,7 @@
+         require(set(files)==set(FILES)|set(LINKS),'Incomplete installation')
+         self.validate_tree()
+         for n,stage in FILES.items():
+-            b=files[n];s=self.stat(STAGE+stage)
+-            require(b['mode']=='0755' and b['ino']==s['ino'] and b['nlink']>=2,'Hard link missing: '+n)
++            require(files[n].get('target')==SEEN+stage and self.same_overlay(stage,self.img[n][1]),'Program link broken: '+n)
+ 
+     def uninstall(self):
+         rows,_=self.hotlist()
+@@ -293,7 +324,7 @@
+             raise
+ 
+     def apply(self,action,key=None,wifi=None,owner=False):
+-        require(action in ('status','stop','install','start','restart','uninstall','reregister'),'Unknown action')
++        require(action in ('status','stop','install','start','restart','uninstall','reregister','migrate'),'Unknown action')
+         ping=self.h.ping()
+         require(ping.get('version')==3 and {'hotpush','hotlist','run','fs_ls','proc_info'}<=set(ping.get('features',[])),'Incompatible hotd')
+         require(action in ('status','stop') or ping.get('build')=='3.2','Requires verified hotd 3.2 overlay receipts')
+@@ -311,6 +342,8 @@
+             if action=='stop':
+                 self.stop()
+                 return
++            if action=='migrate':
++                require(owner and self.stat(BASE) and self.marker()=='clear' and not self.stat(WIFI),'Requires managed USB-only installation')
+             self.validate_tree()
+             rows,table=self.hotlist()
+             self.check_overlays(rows)
+@@ -363,7 +396,10 @@
+             if wifi is False:self.rm(WIFI)
+             self.validate_tree()
+             require(self.safe_file(AUTH) and (key is None or self.stat(AUTH,True)['sha256']==sha(key)),'Authorization readback failed')
+-            if action!='reregister':self.start()
++            if action=='migrate':
++                require(self.marker()=='managed' and self.hotlist()[1]['used']==0,'Check guard and static trust')
++                self.rm(OFF) # launchd only, never RUN start
++            elif action!='reregister':self.start()
+         finally:
+             self.rm(LOCK)
+ 
+--- a/host/deploy_via_27028.py
++++ b/host/deploy_via_27028.py
+@@ -17,10 +17,13 @@
+ def arguments(argv=None):
+     p=argparse.ArgumentParser(description=__doc__)
+     group=p.add_mutually_exclusive_group()
+-    for action in ('status','start','stop','restart','reregister','uninstall'):
++    for action in ('status','start','stop','restart','reregister','migrate','uninstall'):
+         group.add_argument('--'+action,action='store_const',dest='action',const=action)
+     p.set_defaults(action='install')
+-    p.add_argument('--hotctl',type=Path,default=TOP.parent/'nm-heal8-perf-hotd28/hotd32/host/hotctl.py')
++    rel=Path('nm-heal8-perf-hotd28/hotd32/host/hotctl.py')
++    default=TOP.parent/rel
++    if not default.is_file() and TOP.name=='ssh-maint':default=TOP.parent.parent/rel
++    p.add_argument('--hotctl',type=Path,default=default)
+     p.add_argument('--pubkey',type=Path,help='One public key (never the private half)')
+     p.add_argument('--wifi-enable',choices=(0,1),type=int)
+     p.add_argument('--owner-trusted',action='store_true',help='Only with these exact three hashes already in owner trust')

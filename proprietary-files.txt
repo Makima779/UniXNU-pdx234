@@ -1,0 +1,50 @@
+# Proprietary & User-Extracted Input Checklist for Sony Xperia 1 V (PDX234 / XQ-DQ72)
+#
+# ZERO proprietary binaries, Apple OS files, Sony/Qualcomm firmware blobs, shader
+# caches, EFS dumps, TA data, or device pairing records are included in this repo.
+# Obtain every input below from your own hardware and official restore packages.
+#
+# Format (where applicable): relative_path | source | notes
+
+## 1. Apple iOS 27.0.1 (24A446 / iPhone14,7 / D27AP) Restore Inputs
+- inputs/ipsw/iPhone14,7_27.0.1_24A446_Restore.ipsw | Official Apple IPSW | Source for kernelcache, ADT, trust caches, and OS volumes
+- inputs/xnu/kernelcache.decompressed | Extracted from IPSW | XNU 12377.121.6 / D27AP
+- inputs/adt/DeviceTree.d27ap.im4p | Extracted from IPSW | Verified ADT length = 14,492 bytes (do NOT resize)
+- inputs/trust/StaticTrustCache | Extracted from IPSW | Combined with local owner-trust.bundle
+- inputs/trust/Cryptex1,SystemTrustCache | Extracted from IPSW | System cryptex trust module
+- inputs/data/scratch-data-seed.img | Generated locally | Ephemeral or 48 GiB persistent APFS Data seed (never commit)
+
+## 2. Sony Xperia 1 V (PDX234 / SM8550) Stock Firmware Inputs
+- inputs/handset/Android.original.Image | Device stock boot | Used by dual-boot combo & FAT layout template
+- inputs/handset/dtbo.img | Device stock dtbo | Hardware DTB reference
+- inputs/uefi/SILICIUM_UEFI.fd | Built locally from sony-overlay + Mu-Silicium | 3 MiB FD (retained build recommended for 16K)
+- inputs/firmware/adsp/adsp.mdt | Device stock vendor | ADSP / LPASS audio & battery manager firmware
+- inputs/firmware/mpss/modem.mdt | Device stock vendor | SDX70 / SM8550 modem firmware (5G SA / LTE / IMS / eSIM)
+- inputs/firmware/wcn7850/amss.bin | Device stock vendor | WCN7850 Wi-Fi 7 firmware
+- inputs/firmware/wcn7850/m3.bin | Device stock vendor | WCN7850 M3 firmware
+- inputs/firmware/wcn7850/board-2.bin | Device stock vendor | WCN7850 board data file (BDF)
+- inputs/firmware/wcn7850/regdb.bin | Device stock vendor | Regulatory database
+- inputs/firmware/bt/ | Device stock vendor | WCN7850 Bluetooth TLV/NVM firmware
+- inputs/firmware/vpu/vpu30_4v.mbn | Device stock vendor | Iris3 VPU firmware (staged locally into drivers/pdxvpu/fw/)
+- inputs/firmware/haptics/cs40l25a_cal.bin | Device stock vendor | CS40L25A actuator firmware/calibration
+- inputs/firmware/fingerprint/egisap.mbn | Device stock vendor | EgisTec ET713 side Touch ID TA
+
+## 3. Locally-Built Runtime Artifacts (Compiled From Source, Kept Out of Git)
+- inputs/NativeAdrenoMetal.bundle | Built from UniXNU/NativeMetal 19d7e70 + patches/native-metal/pdx234-19d7e70.patch | Packed inside kernel.macho.gpuaddon
+- inputs/kernel.macho.gpuaddon | Assembled locally | NGPUADD2 bundle (includes NativeAdrenoMetal, ShengAudio, wpa_supplicant, shader seeds)
+- inputs/owner-trust.bundle | Assembled locally | Composite CDHash trust cache matching every Mach-O in gpuaddon and stage3
+- inputs/UniXNUCam.dylib | Built from userspace/UniXNUCam/ | Camera HAL injection library
+- inputs/UniXNUVideo.dylib | Built from userspace/UniXNUVideo/ | Iris3 VideoToolbox plugin
+- inputs/UniXNUBB.dylib | Built from userspace/UniXNUBB/ | Baseband / IMS helper
+- inputs/UniXNUFP.dylib | Built from userspace/UniXNUFP/ | Side Touch ID helper
+- inputs/libBKDM1.dylib | Built from userspace/UniXNUFP/ | BiometricKit daemon adapter
+- inputs/UniXNULayout.dylib | Built from userspace/UniXNULayout/ | Display geometry helper
+- inputs/UniXNUBacklight.dylib | Built from userspace/UniXNUBacklight/ | OLED backlight helper
+- inputs/ShengAudio.driver | Built from userspace/ShengAudio/ | CoreAudio HAL plugin
+
+## 4. Strictly Forbidden Device-Private Data (NEVER Commit)
+- Device Trim Area (TA.img) dumps and generated drivers/pdxpower/ModemTaData.inc (see ModemTaData.inc.example)
+- Fastboot serial numbers, UDIDs, ECIDs, IMEIs, ICCIDs, IMSIs, phone numbers, MAC addresses
+- Modem EFS backups, activation codes, carrier profiles, Wi-Fi SSIDs/PSKs
+- Lockdown pairing records, SSH host/user private keys, Gatekeeper handles, fingerprint templates
+- Runtime logs, crash dumps (.ips), and screenshots

@@ -1,0 +1,54 @@
+--- a/bin/build_and_pack.sh
++++ b/bin/build_and_pack.sh
+@@ -1,5 +1,5 @@
+ #!/bin/bash
+-# Usage: PDX_KDIR=<内核树> bash tools/build_and_pack.sh <run> <cand> --addon <path> --trust <path> --addon-entries <N> [--skip-build]
++# Usage: PDX_KDIR=<内核树> bash tools/build_and_pack.sh <run> <cand> --addon <path> --trust <path> --addon-entries <N> [--data-seed <img>] [--skip-build]
+ # 内核树、附加包、信任包、条数都没有默认值：以前的默认值是旧树和旧包，漏写会悄悄编出旧内核。
+ set -euo pipefail
+ 
+@@ -20,6 +20,7 @@
+ ADDON=""
+ TRUST=""
+ ADDON_ENTRIES=""
++DATA_SEED=()  # 空 = pack_and_verify.py 的默认种子
+ 
+ while [ $# -gt 0 ]; do
+   case "$1" in
+@@ -27,6 +28,10 @@
+     --addon) ADDON="$2"; shift 2 ;;
+     --trust) TRUST="$2"; shift 2 ;;
+     --addon-entries) ADDON_ENTRIES="$2"; shift 2 ;;
++    --data-seed)
++      [ $# -ge 2 ] && [ -f "$2" ] || usage "数据种子不存在: ${2:-}"
++      [ "$(basename "$2")" = scratch-data-skip-setup-zh.img ] || usage "数据种子文件名必须是 scratch-data-skip-setup-zh.img: $2"
++      DATA_SEED=(--data-seed "$2"); shift 2 ;;
+     *) echo "Unknown arg: $1" >&2; exit 2 ;;
+   esac
+ done
+@@ -74,4 +79,5 @@
+   --cand "$CAND" \
+   --addon "$ADDON" \
+   --trust "$PACK_TRUST" \
+-  --addon-entries "$ADDON_ENTRIES"
++  --addon-entries "$ADDON_ENTRIES" \
++  "${DATA_SEED[@]}"
+--- a/bin/run_cycle_brief.py
++++ b/bin/run_cycle_brief.py
+@@ -58,6 +58,8 @@
+         cmd_parts.extend(["--trust", args.trust])
+     if args.addon_entries is not None:
+         cmd_parts.extend(["--addon-entries", str(args.addon_entries)])
++    if getattr(args, "data_seed", None):
++        cmd_parts.extend(["--data-seed", args.data_seed])
+ 
+     wsl_cmd = " ".join(cmd_parts)
+     envp = []
+@@ -200,6 +202,7 @@
+     sp.add_argument("--kdir", required=True, help="WSL 内核树（PDX_KDIR），现行底座 ${PDX_WORK_ROOT}/kernel-mega-G；没有默认值")
+     sp.add_argument("--cam-dylib", required=True, help="WSL 相机注入库（PDX_CAM_DYLIB）；确实不要相机就写 none")
+     sp.add_argument("--dual", default=None, help="WSL dual-package 覆盖（PDX_DUAL）")
++    sp.add_argument("--data-seed", default=None, help="WSL 数据种子路径，如 48 GiB 种子 ${PDX_RUNS_DIR}/nm-persist-dpu4-g/seed48/scratch-data-skip-setup-zh.img；默认用 pack_and_verify.py 的 R32 种子")
+     sp.add_argument("--pack-trust", default=None, help="封包用 trust（PDX_PACK_TRUST），默认同 --trust")
+ 
+ 

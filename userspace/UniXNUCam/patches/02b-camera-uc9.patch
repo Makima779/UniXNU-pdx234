@@ -1,0 +1,43 @@
+--- a/PdxCamSensorFeed.mm
++++ b/PdxCamSensorFeed.mm
+@@ -205,7 +205,7 @@
+ - (BOOL)activate {
+     LensGate::Guard lease(gate);
+     PdxCamSensorFeed *old=selected;
+-    if(old==self && gate.current(_token))return YES;
++    if(old==self && gate.current(_token) && !_feed.stuck)return YES;
+     if(old && ![old drain])return NO;
+     _token=gate.advance();
+     selected=self;
+@@ -247,14 +247,28 @@
+ - (void)shut {
+     LensGate::Guard lease(gate);
+     if(!gate.current(_token))return;
+-    (void)[self drain];
++    if(![self drain])return;
+     selected=nil;
+     gate.advance();
+ }
+ - (BOOL)drain {
++    const BOOL was = _feed.opened != 0u;
++    int rc = pdx_feed_stop(&_feed);
++    // STOP closes the old connection even on error. Re-check on a fresh one.
++    if (rc || _feed.stuck) {
++        _feed.stuck=1;
++        for (unsigned n=0;n<2 && _feed.stuck;++n) {
++            if (_feed.ops.open(_feed.ops.ctx,&_feed.memory,&_feed.bytes))continue;
++            PdxCamLiveStatus status{};
++            rc=_feed.ops.call(_feed.ops.ctx,PDX_CAM_LIVE_STATUS,nullptr,0,&status,sizeof(status));
++            _feed.ops.close(_feed.ops.ctx);
++            _feed.memory=nullptr; _feed.bytes=0;
++            if (!rc && !status.rc && status.all_off && !status.stuck && !status.cleanup)
++                _feed.stuck=0;
++        }
++        if (_feed.stuck)return NO;
++    }
+     _token=0;
+-    const BOOL was = _feed.opened != 0u;
+-    const int rc = pdx_feed_stop(&_feed);
+     pthread_mutex_lock(&_lock);
+     ++_session;pthread_cond_broadcast(&_arrived);
+     _generation = 0u;                                   // an old picture must not show up in the next session

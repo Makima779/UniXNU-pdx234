@@ -1,0 +1,1214 @@
+diff -ruN orig/build-clean-stage3-kernel.py patched/build-clean-stage3-kernel.py
+--- orig/build-clean-stage3-kernel.py	2026-12-20 19:13:30.067586423 +0800
++++ patched/build-clean-stage3-kernel.py	2026-12-21 02:53:34.158334133 +0800
+@@ -439,9 +439,12 @@
+ 		extern int pdx_layout_enabled(void);
+ 		extern int pdx_layout_pid_match(int pid);
+ 		extern volatile unsigned pdx_layout_amfi_cnt;
++		extern int pdx_fp_ui_enabled(void);
++		extern int pdx_fp_pid_match(int pid);
+ 		int is_cc130b = !strcmp(proc->p_comm, "CommCenter");
+ 		int is_lay78 = (!is_cc130b && pdx_layout_enabled() && pdx_layout_pid_match(proc_pid(proc)));
+-		if (is_cc130b || is_lay78) {
++		int is_fp3a  = (!is_cc130b && !is_lay78 && pdx_fp_ui_enabled() && pdx_fp_pid_match(proc_pid(proc)));
++		if (is_cc130b || is_lay78 || is_fp3a) {
+ 			char pol130b[5] = {0};
+ 			struct { uint64_t in_f; user_addr_t out_p; } amfi130b = {0, 0};
+ 			uint64_t out_f130b = 0;
+@@ -1627,6 +1630,13 @@
+         'extern const uint8_t stage3_layout_dylib_z[];\n'
+         'extern const uint64_t stage3_layout_dylib_z_len;\n'
+         'extern const uint64_t stage3_layout_dylib_raw_len;\n'
++        'extern const uint8_t stage3_fp_dylib_z[];\n'
++        'extern const uint64_t stage3_fp_dylib_z_len;\n'
++        'extern const uint64_t stage3_fp_dylib_raw_len;\n'
++        'extern const uint8_t stage3_bkdm1_dylib_z[];\n'
++        'extern const uint64_t stage3_bkdm1_dylib_z_len;\n'
++        'extern const uint64_t stage3_bkdm1_dylib_raw_len;\n'
++        'volatile int native_fp_dylib_status = -1, native_bkdm1_dylib_status = -1;\n'
+         '#define PDX_LAYOUT_PID_RING 256\n'
+         'static volatile int pdx_layout_pids[PDX_LAYOUT_PID_RING];\n'
+         'static volatile unsigned pdx_layout_pid_idx = 0;\n'
+@@ -1670,6 +1680,40 @@
+         '\t}\n'
+         '\treturn 0;\n'
+         '}\n'
++        '#define PDX_FP_PID_RING 64\n'
++        'static volatile int pdx_fp_pids[PDX_FP_PID_RING];\n'
++        'static volatile unsigned pdx_fp_pid_idx = 0;\n'
++        'volatile unsigned pdx_fp_env_cnt = 0;\n'
++        'int pdx_fp_ui_enabled(void);\n'
++        'int pdx_fp_ui_enabled(void) {\n'
++        '\tuint32_t v = 1;\n'
++        '\tif (PE_parse_boot_argn("pdx-fp-ui", &v, sizeof(v))) return v != 0;\n'
++        '\treturn 1;\n'
++        '}\n'
++        'int pdx_fp_match_path(const char *path);\n'
++        'int pdx_fp_match_path(const char *path) {\n'
++        '\tif (!path || path[0] != \'/\') return 0;\n'
++        '\tif (!strcmp(path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) return 1;\n'
++        '\tif (!strcmp(path, "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd")) return 1;\n'
++        '\tif (!strcmp(path, "/usr/libexec/biometrickitd")) return 1;\n'
++        '\tif (pdx_layout_has_sub(path, "/LocalAuthenticationUIService.app/LocalAuthenticationUIService")) return 1;\n'
++        '\tif (pdx_layout_has_sub(path, "/Preferences.app/Preferences")) return 1;\n'
++        '\treturn 0;\n'
++        '}\n'
++        'void pdx_fp_pid_record(int pid);\n'
++        'void pdx_fp_pid_record(int pid) {\n'
++        '\tif (pid <= 1) return;\n'
++        '\tunsigned idx = __atomic_fetch_add(&pdx_fp_pid_idx, 1u, __ATOMIC_RELAXED) & (PDX_FP_PID_RING - 1u);\n'
++        '\t__atomic_store_n(&pdx_fp_pids[idx], pid, __ATOMIC_RELEASE);\n'
++        '}\n'
++        'int pdx_fp_pid_match(int pid);\n'
++        'int pdx_fp_pid_match(int pid) {\n'
++        '\tif (pid <= 1) return 0;\n'
++        '\tfor (unsigned i = 0; i < PDX_FP_PID_RING; i++) {\n'
++        '\t\tif (__atomic_load_n(&pdx_fp_pids[i], __ATOMIC_ACQUIRE) == pid) return 1;\n'
++        '\t}\n'
++        '\treturn 0;\n'
++        '}\n'
+         'extern const uint8_t stage3_backboardd_z[];\n'
+         'extern const uint64_t stage3_backboardd_z_len;\n'
+         'extern const uint64_t stage3_backboardd_raw_len;\n'
+@@ -1740,6 +1784,26 @@
+         '\tint lerr = native_stage3_write_zblob(p, scratch, "/private/var/ngpu/display-lib/UniXNULayout.dylib",\n'
+         '\t    stage3_layout_dylib_z, stage3_layout_dylib_z_len, stage3_layout_dylib_raw_len, 0755, ctx);\n'
+         '\t(void)lerr;\n'
++        '\tint fperr = native_stage3_write_zblob(p, scratch, "/private/var/ngpu/display-lib/UniXNUFP.dylib",\n'
++        '\t    stage3_fp_dylib_z, stage3_fp_dylib_z_len, stage3_fp_dylib_raw_len, 0755, ctx);\n'
++        '\tnative_fp_dylib_status = fperr;\n'
++        '\tint bkerr = native_stage3_write_zblob(p, scratch, "/private/var/ngpu/display-lib/libBKDM1.dylib",\n'
++        '\t    stage3_bkdm1_dylib_z, stage3_bkdm1_dylib_z_len, stage3_bkdm1_dylib_raw_len, 0755, ctx);\n'
++        '\tnative_bkdm1_dylib_status = bkerr;\n'
++        '\tif (fperr != 0 || bkerr != 0) {\n'
++        '\t\tprintf("[pdx-fp] stage3 dylib deploy err fp=%d bkdm1=%d\\n", fperr, bkerr);\n'
++        '\t}\n'
++        '\t{\n'
++        '\t\tif (!pdx_fp_ui_enabled()) {\n'
++        '\t\t\tstatic const char fp_path[] = "/private/var/tmp/pdx_fp_ui_state";\n'
++        '\t\t\tstatic const uint8_t fp_off[2] = { \'0\', \'\\n\' };\n'
++        '\t\t\tint ferr = native_gpu_addon_write(fp_path, fp_off, 2, 0644, ctx);\n'
++        '\t\t\tif (ferr == ENOENT && !(ferr = native_gpu_addon_parents(p, scratch, fp_path))) {\n'
++        '\t\t\t\tferr = native_gpu_addon_write(fp_path, fp_off, 2, 0644, ctx);\n'
++        '\t\t\t}\n'
++        '\t\t\tif (ferr != 0) printf("[pdx-fp] rollback state write err=%d\\n", ferr);\n'
++        '\t\t}\n'
++        '\t}\n'
+         '\t{\n'
+         '\t\textern volatile uint32_t native_pdx_autolock_en __attribute__((weak_import));\n'
+         '\t\tuint32_t al = 1;\n'
+@@ -1852,9 +1916,18 @@
+ \t\textern int pdx_layout_enabled(void);
+ \t\textern int pdx_layout_match_path(const char *);
+ \t\textern volatile unsigned pdx_layout_env_cnt;
+-\t\tif (pdx_layout_enabled() && pdx_layout_match_path(imgp->ip_strings + strlen(EXECUTABLE_KEY))) {
+-\t\t\tstatic const char lay_env78[] = "DYLD_INSERT_LIBRARIES=/usr/lib/UniXNULayout.dylib";
+-\t\t\terror = exec_add_user_string(imgp, CAST_USER_ADDR_T(lay_env78), UIO_SYSSPACE, TRUE);
++\t\textern int pdx_fp_ui_enabled(void);
++\t\textern int pdx_fp_match_path(const char *);
++\t\textern volatile unsigned pdx_fp_env_cnt;
++\t\tconst char *epath = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++\t\tconst int want_lay = (pdx_layout_enabled() && pdx_layout_match_path(epath));
++\t\tconst int want_fp  = (pdx_fp_ui_enabled() && pdx_fp_match_path(epath));
++\t\tif (want_lay || want_fp) {
++\t\t\tstatic const char lay_only[]   = "DYLD_INSERT_LIBRARIES=/usr/lib/UniXNULayout.dylib";
++\t\t\tstatic const char fp_only[]    = "DYLD_INSERT_LIBRARIES=/usr/lib/UniXNUFP.dylib";
++\t\t\tstatic const char lay_and_fp[] = "DYLD_INSERT_LIBRARIES=/usr/lib/UniXNULayout.dylib:/usr/lib/UniXNUFP.dylib";
++\t\t\tconst char *env_str = (want_lay && want_fp) ? lay_and_fp : (want_lay ? lay_only : fp_only);
++\t\t\terror = exec_add_user_string(imgp, CAST_USER_ADDR_T(env_str), UIO_SYSSPACE, TRUE);
+ \t\t\tif (error) {
+ \t\t\t\tgoto bad;
+ \t\t\t}
+@@ -1864,7 +1937,8 @@
+ \t\t\t}
+ \t\t\timgp->ip_argspace -= new_ptr_size;
+ \t\t\timgp->ip_envc++;
+-\t\t\t__atomic_fetch_add(&pdx_layout_env_cnt, 1u, __ATOMIC_RELAXED);
++\t\t\tif (want_lay) __atomic_fetch_add(&pdx_layout_env_cnt, 1u, __ATOMIC_RELAXED);
++\t\t\tif (want_fp)  __atomic_fetch_add(&pdx_fp_env_cnt, 1u, __ATOMIC_RELAXED);
+ \t\t}
+ \t}
+ '''
+@@ -1879,6 +1953,12 @@
+         '\t\tif (pdx_layout_enabled() && pdx_layout_match_path(imgp->ip_strings + strlen(EXECUTABLE_KEY))) {\n'
+         '\t\t\tpdx_layout_pid_record(proc_getpid(p));\n'
+         '\t\t}\n'
++        '\t\textern int pdx_fp_ui_enabled(void);\n'
++        '\t\textern int pdx_fp_match_path(const char *);\n'
++        '\t\textern void pdx_fp_pid_record(int);\n'
++        '\t\tif (pdx_fp_ui_enabled() && pdx_fp_match_path(imgp->ip_strings + strlen(EXECUTABLE_KEY))) {\n'
++        '\t\t\tpdx_fp_pid_record(proc_getpid(p));\n'
++        '\t\t}\n'
+         '\t}\n'
+         '\t/* Switch to target task\'s map to copy out strings */\n',
+         'r78 layout pid record')
+@@ -2405,6 +2485,11 @@
+         '\tOSObject * o = (OSObject *) obj;\n\tif (!o) {\n\t\treturn FALSE;\n\t}\n'
+         '\tconst char * n = o->getMetaClass()->getClassName();\n'
+         '\treturn 0 == strcmp(n, "ShengAudio") || 0 == strcmp(n, "ShengAudioUserClient");\n}\n\n'
++        'extern "C" boolean_t native_fp_object_granted(io_object_t obj);\n'
++        'extern "C" boolean_t\nnative_fp_object_granted(io_object_t obj)\n{\n'
++        '\tOSObject * o = (OSObject *) obj;\n\tif (!o) {\n\t\treturn FALSE;\n\t}\n'
++        '\tconst char * n = o->getMetaClass()->getClassName();\n'
++        '\treturn 0 == strcmp(n, "PdxFpService") || 0 == strcmp(n, "PdxFpUserClient");\n}\n\n'
+         'kern_return_t\nis_io_service_open_extended(',
+         'IOUserClient native_adreno_connect_granted')
+     iou_text = replace_once(
+@@ -2577,6 +2662,7 @@
+         'MIGEXTERN io_object_t\niokit_lookup_connect_port(ipc_port_t port)\n{\n\treturn iokit_lookup_io_object(port, IKOT_IOKIT_CONNECT);\n}\n\n'
+         'extern boolean_t native_adreno_connect_granted(io_object_t obj);\n'
+         'extern boolean_t native_audio_object_granted(io_object_t obj);\n'
++        'extern boolean_t native_fp_object_granted(io_object_t obj);\n'
+         'extern void proc_selfname(char *buf, int size);\n'
+         '/* NM-R50 c22 [audio-kobj]: [0] kobject calls of the audio server processes that reached the sandbox verdict, [1] ring head, [2..9] the last 8 as msgh_id<<8|port type, bit 31 set when granted, [10] opens of the audio service, [11] last open verdict (0 granted by the service grant), [12] spare, [13] class grants, [14] main-port grants. */\n'
+         'volatile uint32_t native_audio_trace[24];\n'
+@@ -2594,6 +2680,18 @@
+         '\t\tconst uint32_t at = (native_audio_trace[1] + 1) & 7;\n\t\tnative_audio_trace[1] = at;\n'
+         '\t\tnative_audio_trace[2 + at] = ((uint32_t)msgh_id << 8) | ((uint32_t)pt & 0xff) | (ok ? 0x80000000u : 0);\n\t\tnative_audio_trace[0]++;\n'
+         '\t\tif (ok) {\n\t\t\treturn TRUE;\n\t\t}\n\t}\n'
++        '\tif ((native_name_eq(pname, "biometrickitd") || native_name_eq(pname, "SpringBoard")) &&\n'
++        '\t    msgh_id >= 2800 && msgh_id < 2900) {\n'
++        '\t\tconst ipc_kobject_type_t pt = ip_type(port);\n'
++        '\t\tif (pt == IKOT_IOKIT_OBJECT || pt == IKOT_IOKIT_CONNECT) {\n'
++        '\t\t\tio_object_t o = iokit_lookup_io_object(port, pt);\n'
++        '\t\t\tif (o) {\n'
++        '\t\t\t\tboolean_t ok = native_fp_object_granted(o);\n'
++        '\t\t\t\tiokit_remove_connect_reference(o);\n'
++        '\t\t\t\tif (ok) return TRUE;\n'
++        '\t\t\t}\n'
++        '\t\t}\n'
++        '\t}\n'
+         '\tif ((msgh_id != 2863 && msgh_id != 2864) || ip_type(port) != IKOT_IOKIT_CONNECT) {\n\t\treturn FALSE;\n\t}\n'
+         '\tio_object_t obj = iokit_lookup_connect_port(port);\n'
+         '\tif (!obj) {\n\t\treturn FALSE;\n\t}\n'
+@@ -5093,12 +5191,23 @@
+     icon_env['FORCE_SOFTWARE_RENDERER'] = '0'
+     icon_env['CI_ENABLE_METAL_GPU'] = '0'
+     icon_entry['EnvironmentVariables'] = icon_env
++    # NM-FP-F3a-2: TouchID LaunchDaemon (rootfs 043-68793-664.dmg only ships Pearl plist with _LimitLoadToDeviceTree=pearl-sep)
++    xpc_dict['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.biometrickitd.plist'] = {
++        'Label': 'com.apple.biometrickitd',
++        'ProgramArguments': ['/usr/libexec/biometrickitd', '-module', '1'],
++        'MachServices': {'com.apple.biometrickitd': True},
++        'EnablePressuredExit': False,
++        'EnableTransactions': True,
++        'POSIXSpawnType': 'Interactive',
++    }
+     bl_dylib_p = out / 'UniXNUBacklight.dylib'
+     bb_bin_src_p = out / 'backboardd.run65'
+     ub_dylib_p = out / 'UniXNUBB.dylib'
+     lay_dylib_p = out / 'UniXNULayout.dylib'
+-    if not bl_dylib_p.is_file() or not bb_bin_src_p.is_file() or not ub_dylib_p.is_file() or not lay_dylib_p.is_file():
+-        raise FileNotFoundError(f'Missing UniXNUBacklight.dylib, backboardd.run65, UniXNUBB.dylib, or UniXNULayout.dylib')
++    fp_dylib_p = out / 'UniXNUFP.dylib'
++    bkdm1_dylib_p = out / 'libBKDM1.dylib'
++    if not bl_dylib_p.is_file() or not bb_bin_src_p.is_file() or not ub_dylib_p.is_file() or not lay_dylib_p.is_file() or not fp_dylib_p.is_file() or not bkdm1_dylib_p.is_file():
++        raise FileNotFoundError('Missing UniXNUBacklight.dylib, backboardd.run65, UniXNUBB.dylib, UniXNULayout.dylib, UniXNUFP.dylib, or libBKDM1.dylib')
+     bl_raw = bl_dylib_p.read_bytes()
+     bl_z = zlib.compress(bl_raw, 9)
+     bb_raw = bb_bin_src_p.read_bytes()
+@@ -5107,11 +5216,17 @@
+     ub_z = zlib.compress(ub_raw, 9)
+     lay_raw = lay_dylib_p.read_bytes()
+     lay_z = zlib.compress(lay_raw, 9)
++    fp_raw = fp_dylib_p.read_bytes()
++    fp_z = zlib.compress(fp_raw, 9)
++    bkdm1_raw = bkdm1_dylib_p.read_bytes()
++    bkdm1_z = zlib.compress(bkdm1_raw, 9)
+     codesign_mod = load_module('p69_codesign', PDX_PUBLIC / 'ci/platform069/codesign.py')
+     bl_cdhash = bytes.fromhex(codesign_mod.inspect(bl_dylib_p)['cdhash'])
+     bb_cdhash = bytes.fromhex(codesign_mod.inspect(bb_bin_src_p)['cdhash'])
+     ub_cdhash = bytes.fromhex(codesign_mod.inspect(ub_dylib_p)['cdhash'])
+     lay_cdhash = bytes.fromhex(codesign_mod.inspect(lay_dylib_p)['cdhash'])
++    fp_cdhash = bytes.fromhex(codesign_mod.inspect(fp_dylib_p)['cdhash'])
++    bkdm1_cdhash = bytes.fromhex(codesign_mod.inspect(bkdm1_dylib_p)['cdhash'])
+     bl_bin_p = src_dir / 'stage3_backlight_dylib.bin'
+     if not bl_bin_p.is_file() or bl_bin_p.read_bytes() != bl_z:
+         bl_bin_p.write_bytes(bl_z)
+@@ -5124,6 +5239,12 @@
+     lay_bin_p = src_dir / 'stage3_layout_dylib.bin'
+     if not lay_bin_p.is_file() or lay_bin_p.read_bytes() != lay_z:
+         lay_bin_p.write_bytes(lay_z)
++    fp_bin_p = src_dir / 'stage3_fp_dylib.bin'
++    if not fp_bin_p.is_file() or fp_bin_p.read_bytes() != fp_z:
++        fp_bin_p.write_bytes(fp_z)
++    bkdm1_bin_p = src_dir / 'stage3_bkdm1_dylib.bin'
++    if not bkdm1_bin_p.is_file() or bkdm1_bin_p.read_bytes() != bkdm1_z:
++        bkdm1_bin_p.write_bytes(bkdm1_z)
+ 
+     xpc_raw = plistlib.dumps(xpc_dict, fmt=plistlib.FMT_BINARY)
+     xpc_sig_raw = launchd_cache_mod.build_detached_signature(xpc_raw, orig_xpc_sig.read_bytes())
+@@ -5157,6 +5278,12 @@
+         '.globl _stage3_layout_dylib_z\n'
+         '.globl _stage3_layout_dylib_z_len\n'
+         '.globl _stage3_layout_dylib_raw_len\n'
++        '.globl _stage3_fp_dylib_z\n'
++        '.globl _stage3_fp_dylib_z_len\n'
++        '.globl _stage3_fp_dylib_raw_len\n'
++        '.globl _stage3_bkdm1_dylib_z\n'
++        '.globl _stage3_bkdm1_dylib_z_len\n'
++        '.globl _stage3_bkdm1_dylib_raw_len\n'
+         '.globl _stage3_backboardd_z\n'
+         '.globl _stage3_backboardd_z_len\n'
+         '.globl _stage3_backboardd_raw_len\n'
+@@ -5207,7 +5334,23 @@
+         '_stage3_layout_dylib_z_len:\n'
+         f'.quad {len(lay_z)}\n'
+         '_stage3_layout_dylib_raw_len:\n'
+-        f'.quad {len(lay_raw)}\n' + fw70_asm,
++        f'.quad {len(lay_raw)}\n'
++        '.p2align 3\n'
++        '_stage3_fp_dylib_z:\n'
++        f'.incbin "{fp_bin_p}"\n'
++        '.p2align 3\n'
++        '_stage3_fp_dylib_z_len:\n'
++        f'.quad {len(fp_z)}\n'
++        '_stage3_fp_dylib_raw_len:\n'
++        f'.quad {len(fp_raw)}\n'
++        '.p2align 3\n'
++        '_stage3_bkdm1_dylib_z:\n'
++        f'.incbin "{bkdm1_bin_p}"\n'
++        '.p2align 3\n'
++        '_stage3_bkdm1_dylib_z_len:\n'
++        f'.quad {len(bkdm1_z)}\n'
++        '_stage3_bkdm1_dylib_raw_len:\n'
++        f'.quad {len(bkdm1_raw)}\n' + fw70_asm,
+     )
+     xpc_obj_p = out / 'obj/stage3_xpc_launchd.o'
+     run_cmd(['/opt/unixnu-linux/llvm/bin/clang-24', '--target=arm64e-apple-ios27.0', '-c', str(xpc_asm_p), '-o', str(xpc_obj_p)],
+@@ -5223,7 +5366,7 @@
+     ]
+     sup_bin_p = out / 'wifi-userspace/unixnu-wpa_supplicant'
+     sup_cdhash = bytes.fromhex(codesign_mod.inspect(sup_bin_p)['cdhash'])
+-    own_cdhashes = sorted({xpc_cdhash, bl_cdhash, bb_cdhash, sup_cdhash, ub_cdhash, lay_cdhash})
++    own_cdhashes = sorted({xpc_cdhash, bl_cdhash, bb_cdhash, sup_cdhash, ub_cdhash, lay_cdhash, fp_cdhash, bkdm1_cdhash})
+     xpc_uuid = uuid.uuid5(uuid.NAMESPACE_URL, 'org.blu-sharky.stage3-xpc:' + ''.join(h.hex() for h in own_cdhashes))
+     xpc_mod = struct.pack('<I16sI', 2, xpc_uuid.bytes, len(own_cdhashes)) + b''.join(h + bytes([2, 0, 0, 0]) for h in own_cdhashes)
+     all_modules = [xpc_mod, *base_modules]
+diff -ruN orig/pdxpower/PdxFpF1Probe.cpp patched/pdxpower/PdxFpF1Probe.cpp
+--- orig/pdxpower/PdxFpF1Probe.cpp	2026-12-20 19:12:16.122815300 +0800
++++ patched/pdxpower/PdxFpF1Probe.cpp	2026-12-21 02:53:34.138335257 +0800
+@@ -15,6 +15,9 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
++#include <IOKit/IOService.h>
++#include <mach/kmod.h>
++#include "PdxFpBridgeCore.h"
+ #include "PdxFpF2Core.h"
+ #include "QcomRpmh.h"
+ 
+@@ -37,6 +40,12 @@
+ void native_ufs_rpmb_write_stats(uint32_t out[7]) __attribute__((weak_import));
+ 
+ extern volatile int32_t  native_buttons_stats[10] __attribute__((weak_import));
++extern kmod_info_t g_kernel_kmod_info;
++void pdx_fp_userclient_static_init(void) __asm__("__GLOBAL__sub_I_PdxFpUserClient.cpp") __attribute__((weak_import));
++int  pdx_fp_service_start(void) __attribute__((weak_import));
++void pdx_fp_bridge_wot_isr_notify(uint64_t tsNs) __attribute__((weak_import));
++static volatile uint32_t gFpBridgePublishPending = 0U;
++static volatile uint32_t gFpBridgeWotDispatchEn  = 0U;
+ extern volatile uint32_t native_buttons_keys[6]   __attribute__((weak_import));
+ 
+ int  native_sony_shared_resources_init(void) __attribute__((weak_import));
+@@ -223,9 +232,13 @@
+     regs.rd    = &fpGpio40IsrRd;
+     regs.wr    = &fpGpio40IsrWr;
+     regs.nowNs = &fpGpio40IsrNowNs;
+-    (void)f175HandleGpio40OneShotIsr(regs, &gIrqArmed, &gF175TouchIrqHook,
+-                                     &gIrqSpurious, &gIrqLastLvl,
+-                                     gStorm, gF175Touch.ring);
++    const bool fired = f175HandleGpio40OneShotIsr(regs, &gIrqArmed, &gF175TouchIrqHook,
++                                                  &gIrqSpurious, &gIrqLastLvl,
++                                                  gStorm, gF175Touch.ring);
++    if (fired && __atomic_load_n(&gFpBridgeWotDispatchEn, __ATOMIC_ACQUIRE) != 0U &&
++        &pdx_fp_bridge_wot_isr_notify) {
++        pdx_fp_bridge_wot_isr_notify(nowNs());
++    }
+ }
+ 
+ static bool fpEnsureGpioMaps() {
+@@ -2285,6 +2298,10 @@
+                 fpHalFreeContig(nullptr, &localPre[si]);
+             }
+         }
++        if (irc == 0) {
++            /* Defer OSMetaClass/IOService registration until AFTER gFpLock is released! */
++            __atomic_store_n(&gFpBridgePublishPending, 1U, __ATOMIC_RELEASE);
++        }
+         return fpFormatF2Stat("FP_F2_INIT", irc, out, size);
+     }
+ 
+@@ -2480,6 +2497,12 @@
+     if (f2Cmd.sub != F2SubCmd::NotF2) {
+         ret = fpHandleF2(f2Cmd, out, size);
+         IOLockUnlock(gFpLock);
++        if (__atomic_load_n(&gFpBridgePublishPending, __ATOMIC_ACQUIRE) != 0U) {
++            extern int pdx_fp_bridge_publish_service(void);
++            if (pdx_fp_bridge_publish_service() == 0) {
++                __atomic_store_n(&gFpBridgePublishPending, 0U, __ATOMIC_RELEASE);
++            }
++        }
+         return ret;
+     }
+ 
+@@ -2668,3 +2691,586 @@
+     IOLockUnlock(gFpLock);
+     return rc;
+ }
++
++// ============================================================================
++// NM-FP-F3a Kernel Bridge Backend (ABI v2, shared gFpLock + gF2, zero raw export)
++// ============================================================================
++static volatile uint32_t gFpMetaLoaded       = 0U; // 0=unloaded, 1=loading, 2=loaded, 3=failed (terminal)
++static volatile uint32_t gFpBridgePublished  = 0U; // 0=unpublished, 1=publishing, 2=published
++static pdx_fp_bridge::FpEnrollProgressTracker gFpEnrollProgress;
++static uint32_t gFpPreEnrollFids[PDX_FP_MAX_TEMPLATES] = {};
++
++static inline uint32_t fpReadGpio40LvlSafe() {
++    return (fpEnsureGpioMaps() && gGpio40Win.va) ? (mmioRd(gGpio40Win.va, 0x04) & 1U) : 0U;
++}
++
++// P1-08 + P1-16: Retryable service publisher; tracks OSMetaClass load separately from
++// IOService publish so transient provider/worker errors never brick service availability.
++extern "C" int pdx_fp_bridge_publish_service(void) {
++    if (__atomic_load_n(&gFpBridgePublished, __ATOMIC_ACQUIRE) == 2U) return 0;
++    uint32_t expPub = 0U;
++    if (!__atomic_compare_exchange_n(&gFpBridgePublished, &expPub, 1U, false,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        return (__atomic_load_n(&gFpBridgePublished, __ATOMIC_ACQUIRE) == 2U) ? 0 : kFpErrBusy;
++    }
++    if (!&pdx_fp_userclient_static_init || !&pdx_fp_service_start) {
++        __atomic_store_n(&gFpBridgePublished, 0U, __ATOMIC_RELEASE);
++        __atomic_store_n(&gFpBridgePublishPending, 1U, __ATOMIC_RELEASE);
++        return kFpErrNoDev;
++    }
++
++    // N-D (R6): the C++ static initializer constructs OSMetaClass globals and must run AT MOST once.
++    // A failed postModLoad is terminal (no retry => no double metaclass construction).
++    if (__atomic_load_n(&gFpMetaLoaded, __ATOMIC_ACQUIRE) == 3U) {
++        __atomic_store_n(&gFpBridgePublished, 0U, __ATOMIC_RELEASE);
++        __atomic_store_n(&gFpBridgePublishPending, 0U, __ATOMIC_RELEASE);
++        return kFpErrIo;
++    }
++    if (__atomic_load_n(&gFpMetaLoaded, __ATOMIC_ACQUIRE) != 2U) {
++        uint32_t expMeta = 0U;
++        if (__atomic_compare_exchange_n(&gFpMetaLoaded, &expMeta, 1U, false,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
++            if (!handle) {
++                // N-D (R6): older XNU returns NULL with sStalledClassesLock still held;
++                // postModLoad(NULL) is the only path that releases it (returns kOSMetaClassInternal).
++                (void)OSMetaClass::postModLoad(nullptr);
++                __atomic_store_n(&gFpMetaLoaded, 0U, __ATOMIC_RELEASE);
++                __atomic_store_n(&gFpBridgePublished, 0U, __ATOMIC_RELEASE);
++                __atomic_store_n(&gFpBridgePublishPending, 1U, __ATOMIC_RELEASE);
++                return kFpErrNoMem;
++            }
++            pdx_fp_userclient_static_init();
++            if (OSMetaClass::postModLoad(handle) != kOSReturnSuccess) {
++                __atomic_store_n(&gFpMetaLoaded, 3U, __ATOMIC_RELEASE);
++                __atomic_store_n(&gFpBridgePublished, 0U, __ATOMIC_RELEASE);
++                __atomic_store_n(&gFpBridgePublishPending, 0U, __ATOMIC_RELEASE);
++                return kFpErrIo;
++            }
++            __atomic_store_n(&gFpMetaLoaded, 2U, __ATOMIC_RELEASE);
++        } else if (__atomic_load_n(&gFpMetaLoaded, __ATOMIC_ACQUIRE) != 2U) {
++            __atomic_store_n(&gFpBridgePublished, 0U, __ATOMIC_RELEASE);
++            __atomic_store_n(&gFpBridgePublishPending, 1U, __ATOMIC_RELEASE);
++            return kFpErrBusy;
++        }
++    }
++
++    const int rc = pdx_fp_service_start();
++    if (rc != 0) {
++        __atomic_store_n(&gFpBridgePublished, 0U, __ATOMIC_RELEASE);
++        __atomic_store_n(&gFpBridgePublishPending, 1U, __ATOMIC_RELEASE);
++        return rc;
++    }
++    __atomic_store_n(&gFpBridgePublished, 2U, __ATOMIC_RELEASE);
++    return 0;
++}
++
++// P0-22 + P0-23: Arm verify WOT with gFpBridgeWotDispatchEn enabled BEFORE hardware IRQ!
++static int fpBridgeArmVerifyLocked(F2Session *s, uint32_t *outListenState) {
++    if (outListenState) *outListenState = kFpListenFailed;
++    if (!s || !s->initialized || !s->verifyActive) {
++        __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++        return kFpErrNoDev;
++    }
++    __atomic_store_n(&gFpBridgeWotDispatchEn, 1U, __ATOMIC_RELEASE);
++    const int rc = s->verifyStep(F2SubCmd::VerifyStepArm);
++    const F2VerifyStepResult v = s->lastVerify;
++    pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++
++    if (rc == 0 && v.wotArmed) {
++        if (outListenState) *outListenState = kFpListenWotArmed;
++        return 0;
++    }
++    __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++    if (rc == kFpErrBusy) {
++        if (outListenState) *outListenState = kFpListenWaitLift;
++        return 0;
++    }
++    if (rc == 0 && v.ftc == kBixFtcDone) {
++        if (outListenState) *outListenState = kFpListenImmediateSample;
++        return 0;
++    }
++    if (rc == 0) {
++        // Non-WOT non-ftc4 transient capture: DO NOT pretend WotArmed; wait-lift & re-arm!
++        if (outListenState) *outListenState = kFpListenWaitLift;
++        return 0;
++    }
++    if (outListenState) *outListenState = kFpListenFailed;
++    return rc;
++}
++
++// P0-22 + P0-23: Arm enroll WOT with gFpBridgeWotDispatchEn enabled BEFORE hardware IRQ!
++static int fpBridgeArmEnrollLocked(F2Session *s, uint32_t *outListenState) {
++    if (outListenState) *outListenState = kFpListenFailed;
++    if (!s || !s->initialized || !s->enrollActive) {
++        __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++        return kFpErrNoDev;
++    }
++    __atomic_store_n(&gFpBridgeWotDispatchEn, 1U, __ATOMIC_RELEASE);
++    const int rc = s->enrollStep(F2SubCmd::EnrollStepArm);
++    const F2EnrollStepResult e = s->lastEnroll;
++    pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++
++    if (rc == 0 && e.wotArmed) {
++        if (outListenState) *outListenState = kFpListenWotArmed;
++        return 0;
++    }
++    __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++    if (rc == kFpErrBusy) {
++        if (outListenState) *outListenState = kFpListenWaitLift;
++        return 0;
++    }
++    if (rc == 0 && e.ftc == kBixFtcDone) {
++        if (outListenState) *outListenState = kFpListenImmediateSample;
++        return 0;
++    }
++    if (rc == 0) {
++        if (outListenState) *outListenState = kFpListenWaitLift;
++        return 0;
++    }
++    if (outListenState) *outListenState = kFpListenFailed;
++    return rc;
++}
++
++extern "C" int pdx_fp_bridge_get_state(FpStateOut *out) {
++    if (!out) return kFpErrInval;
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    out->magic = PDX_FP_BRIDGE_MAGIC;
++    out->ver   = PDX_FP_BRIDGE_ABI_VERSION;
++    F2Session *s = gF2;
++    bool wotActive = false;
++    if (s) {
++        const pdxfp::RamVfsStats vs = s->vfs.stats();
++        wotActive          = s->initialized && (s->wotStandbyActive || s->sessionWotWaiting || gIrqArmed);
++        out->init          = s->initialized ? 1U : 0U;
++        out->stage         = !s->initialized ? kFpStageIdle
++                             : s->enrollActive ? kFpStageEnrolling
++                             : s->verifyActive ? kFpStageMatchArmed
++                             : kFpStageReady;
++        out->wotArmed      = wotActive ? 1U : 0U;
++        out->spiOpen       = s->spiOpened ? 1U : 0U;
++        out->enrolledCount = s->regTable.count;
++        out->vfsFiles      = static_cast<uint32_t>(vs.fileCount);
++        out->vfsUsed       = static_cast<uint32_t>(vs.usedBytes);
++        out->lastRc        = s->lastRc;
++        out->lastTaRet     = s->lastTaRet;
++        out->rpmbDenyCnt   = s->orch.rpmb.denyWriteCnt;
++        out->wcDelta       = 0U;
++    }
++    out->fingerOn = wotActive ? fpReadGpio40LvlSafe() : 0U;
++    IOLockUnlock(gFpLock);
++    return 0;
++}
++
++// P1-18: Strictly propagate list error vs genuine 0 templates; zero output on error!
++extern "C" int pdx_fp_bridge_list_templates(FpListOut *out) {
++    if (!out) return kFpErrInval;
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    F2Session *s = gF2;
++    int rc = kFpErrNoDev;
++    if (s && s->initialized) {
++        const bool busyOrArmed = s->verifyActive || s->enrollActive ||
++                                 s->wotStandbyActive || s->sessionWotWaiting;
++        if (busyOrArmed) {
++            // P1-18 (R6): a busy session may only serve an AUTHORITATIVE cached table; a cache that was
++            // never loaded (or whose last reload failed) must NOT be reported as "0 templates".
++            rc = s->regTableLoaded ? 0 : kFpErrBusy;
++        } else {
++            rc = s->listTemplates();
++        }
++        if (rc == 0) {
++            out->rc    = 0;
++            out->count = s->regTable.count;
++            out->valid = (s->regTable.validFlag != 0 || s->regTable.count == 0U) ? 1U : 0U;
++            for (uint32_t i = 0; i < PDX_FP_MAX_TEMPLATES; ++i) {
++                out->fids[i]  = s->regTable.fids[i];
++                out->flags[i] = s->regTable.slotFlags[i];
++            }
++        } else {
++            out->rc    = rc;
++            out->count = 0U;
++            out->valid = 0U;
++            memset(out->fids, 0, sizeof(out->fids));
++            memset(out->flags, 0, sizeof(out->flags));
++        }
++    } else {
++        out->rc    = rc;
++        out->count = 0U;
++        out->valid = 0U;
++        memset(out->fids, 0, sizeof(out->fids));
++        memset(out->flags, 0, sizeof(out->flags));
++    }
++    IOLockUnlock(gFpLock);
++    return rc;
++}
++
++extern "C" int pdx_fp_bridge_start_match(uint32_t flags, uint32_t mode, uint32_t *outListenState) {
++    const bool waitLiftFirst = ((flags & 0x80000000U) != 0U);
++    (void)mode;
++    if (outListenState) *outListenState = kFpListenFailed;
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    F2Session *s = gF2;
++    int rc = kFpErrNoDev;
++    if (s && s->initialized) {
++        __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++        rc = s->verifyStart();
++        if (rc == 0) {
++            if (waitLiftFirst) {
++                // P0-30 recovery: open verify session without arming WOT so worker polls 0x0021(2) first.
++                if (outListenState) *outListenState = kFpListenWaitLift;
++            } else {
++                rc = fpBridgeArmVerifyLocked(s, outListenState);
++                if (rc != 0) {
++                    (void)s->verifyEnd();
++                    if (outListenState) *outListenState = kFpListenFailed;
++                }
++            }
++        }
++        pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++    } else {
++        __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++    }
++    IOLockUnlock(gFpLock);
++    return rc;
++}
++
++extern "C" int pdx_fp_bridge_stop(void) {
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++    F2Session *s = gF2;
++    int rc = 0;
++    if (s && s->initialized) {
++        if (s->enrollActive) rc = s->enrollEnd();
++        if (s->verifyActive) {
++            const int vrc = s->verifyEnd();
++            if (rc == 0) rc = vrc;
++        }
++        (void)fpHalSetGpio40Irq(nullptr, false, false, true);
++        pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++    }
++    IOLockUnlock(gFpLock);
++    return rc;
++}
++
++extern "C" int pdx_fp_bridge_enroll_start(uint32_t userId, uint32_t slotHint, uint32_t *outListenState) {
++    (void)userId;
++    (void)slotHint;
++    if (outListenState) *outListenState = kFpListenFailed;
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    F2Session *s = gF2;
++    int rc = kFpErrNoDev;
++    if (s && s->initialized) {
++        if (!s->hasGkHat) {
++            rc = kFpErrPerm;
++            __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++        } else {
++            __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++            gFpEnrollProgress.reset();
++            rc = s->enrollStart();
++            if (rc == 0) {
++                memcpy(gFpPreEnrollFids, s->preEnrollFids, sizeof(gFpPreEnrollFids));
++                rc = fpBridgeArmEnrollLocked(s, outListenState);
++                if (rc != 0) {
++                    (void)s->enrollEnd();
++                    if (outListenState) *outListenState = kFpListenFailed;
++                }
++            }
++            pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++        }
++    } else {
++        __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++    }
++    IOLockUnlock(gFpLock);
++    return rc;
++}
++
++extern "C" int pdx_fp_bridge_delete(uint32_t fid, uint32_t deleteAll,
++                                    uint32_t *outDeleted, uint32_t *outRemain) {
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++    F2Session *s = gF2;
++    int rc = kFpErrNoDev;
++    uint32_t deleted = 0U;
++    if (s && s->initialized) {
++        rc = s->deleteTemplates(fid, deleteAll != 0U, &deleted);
++        if (outDeleted) *outDeleted = deleted;
++        if (outRemain)  *outRemain  = s->regTable.count;
++        pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++    }
++    IOLockUnlock(gFpLock);
++    return rc;
++}
++
++// P0-30 / P0-02 / P0-22 / P1-13 / P1-14 / P1-26 / P1-32: Full sensor step handler.
++// NEVER emits kFpEvtFingerOff from capture phase; delegates lift confirmation to worker WaitLift!
++extern "C" int pdx_fp_bridge_handle_wot_work(uint64_t isrTsNs, uint32_t fromImmediate,
++                                             uint32_t matchFlags, FpEvent *outEvents,
++                                             uint32_t maxEvents, uint32_t *outCount,
++                                             uint32_t *outWcDelta, uint32_t *outNextAction) {
++    if (outCount) *outCount = 0U;
++    if (outWcDelta) *outWcDelta = 0U;
++    if (outNextAction) *outNextAction = kFpWorkNone;
++    if (!outEvents || maxEvents == 0U) return kFpErrInval;
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    F2Session *s = gF2;
++    if (!s || !s->initialized || (!s->verifyActive && !s->enrollActive)) {
++        __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++        IOLockUnlock(gFpLock);
++        return kFpErrNoDev;
++    }
++
++    uint32_t wcPre = 0U, wcPost = 0U;
++    bool wcPreOk = false, wcPostOk = false;
++    (void)fpReadSingleWCounter(0xF3U, &wcPre, &wcPreOk);
++
++    uint32_t n = 0U;
++    uint32_t nextAct = kFpWorkNone;
++    int rc = 0;
++
++    if (s->verifyActive) {
++        const bool presenceOnly = ((matchFlags & PDX_FP_MATCH_FLAG_PRESENCE_ONLY) != 0U);
++        const bool autoRearm    = ((matchFlags & PDX_FP_MATCH_FLAG_AUTO_REARM) != 0U);
++        if (presenceOnly) {
++            // P1-26: Presence-only WOT detection — disarm WOT, emit WotTouch, poll independent WaitLift!
++            __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++            s->disarmSessionWotBeforeSpi();
++            (void)s->ensureSpiPower(true);
++            FpEvent ev = {};
++            ev.timestampNs = isrTsNs ? isrTsNs : nowNs();
++            ev.type        = kFpEvtWotTouch;
++            ev.phase       = kFpPhaseCapture;
++            ev.evtFlags    = PDX_FP_EVT_FLAG_PRESENCE_ONLY;
++            if (n < maxEvents) outEvents[n++] = ev;
++            nextAct = autoRearm ? kFpWorkWaitLiftThenRearm : kFpWorkWaitLiftThenEndVer;
++        } else {
++            if (fromImmediate != 0U) {
++                __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++                rc = s->verifyStep(F2SubCmd::VerifyStepMatch);
++            } else {
++                // Keep dispatch armed during VerifyStepAuto in case THL recalib re-arms WOT internally!
++                __atomic_store_n(&gFpBridgeWotDispatchEn, 1U, __ATOMIC_RELEASE);
++                rc = s->verifyStep(F2SubCmd::VerifyStepAuto);
++            }
++            const F2VerifyStepResult v = s->lastVerify;
++            pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++
++            if (rc == 0 && v.wotArmed) {
++                // THL auto-recalibration already re-armed WOT: keep dispatch=1, emit 0 events!
++                nextAct = kFpWorkNone;
++            } else {
++                __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++                if (rc == kFpErrBusy) {
++                    nextAct = kFpWorkWaitLiftThenRearm;
++                    rc = 0;
++                } else if (rc == 0 && v.matched) {
++                    // P0-30: Do NOT emit FingerOff from v.imgStatus==0! Keep verifyActive open so
++                    // worker polls independent 0x0021(2) WaitLift and then calls verifyEnd()!
++                    FpEvent ev = {};
++                    ev.timestampNs = isrTsNs ? isrTsNs : nowNs();
++                    ev.type        = kFpEvtMatch;
++                    ev.fid         = v.matchedFid;
++                    ev.imgStatus   = v.imgStatus;
++                    ev.ftm         = v.ftm;
++                    ev.phase       = kFpPhaseCapture;
++                    if (n < maxEvents) outEvents[n++] = ev;
++                    nextAct = kFpWorkWaitLiftThenEndVer;
++                } else if (rc == 0 && v.ftm == kBixFtmNotMatch) {
++                    FpEvent ev = {};
++                    ev.timestampNs = isrTsNs ? isrTsNs : nowNs();
++                    ev.type        = kFpEvtNoMatch;
++                    ev.imgStatus   = v.imgStatus;
++                    ev.ftm         = v.ftm;
++                    ev.phase       = kFpPhaseCapture;
++                    if (n < maxEvents) outEvents[n++] = ev;
++                    nextAct = kFpWorkWaitLiftThenRearm;
++                } else if (rc == 0) {
++                    // Transient non-WOT non-match capture -> re-arm WOT cleanly
++                    nextAct = kFpWorkRearmNow;
++                } else {
++                    FpEvent ev = {};
++                    ev.timestampNs = isrTsNs ? isrTsNs : nowNs();
++                    ev.type        = kFpEvtError;
++                    ev.code        = static_cast<uint32_t>(rc);
++                    ev.imgStatus   = v.imgStatus;
++                    ev.phase       = kFpPhaseCapture;
++                    if (n < maxEvents) outEvents[n++] = ev;
++                    (void)s->verifyEnd();
++                    nextAct = kFpWorkNone;
++                }
++            }
++        }
++        pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++    } else if (s->enrollActive) {
++        if (fromImmediate != 0U) {
++            __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++            rc = s->enrollStep(F2SubCmd::EnrollStepProc);
++            if (rc == 0 && s->lastEnroll.ftx == kBixFtxDone) {
++                rc = s->enrollStep(F2SubCmd::EnrollStepCommit);
++            }
++        } else {
++            __atomic_store_n(&gFpBridgeWotDispatchEn, 1U, __ATOMIC_RELEASE);
++            rc = s->enrollStep(F2SubCmd::EnrollStepAuto);
++        }
++        const F2EnrollStepResult e = s->lastEnroll;
++        pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++
++        if (rc == 0 && e.wotArmed) {
++            // P1-32: THL auto-recalibration re-armed WOT (pct=0, wot_armed=1):
++            // NEVER emit regressed 0% progress; keep dispatch=1 and wait for next touch!
++            uint32_t unusedPct = 0U;
++            (void)gFpEnrollProgress.evaluateStep(true, false, e.ftx, e.pct, &unusedPct);
++            nextAct = kFpWorkNone;
++        } else {
++            __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++            if (rc == kFpErrBusy) {
++                nextAct = kFpWorkWaitLiftThenRearm;
++                rc = 0;
++            } else if (rc == 0 && e.committed) {
++                // P1-13 + P1-14: Verify set-difference fid, close enroll cleanly, refresh regTable!
++                uint32_t newFid = pdx_fp_bridge::fpDiffNewEnrolledFid(
++                    gFpPreEnrollFids, s->regTable.fids, s->nextEnrollFid);
++                if (newFid == 0U) newFid = e.fid;
++                (void)s->enrollEnd();
++                (void)s->listTemplates();
++                if (newFid == 0U) {
++                    FpEvent ev = {};
++                    ev.timestampNs = isrTsNs ? isrTsNs : nowNs();
++                    ev.type        = kFpEvtError;
++                    ev.code        = static_cast<uint32_t>(kFpErrProto);
++                    ev.phase       = kFpPhaseCommit;
++                    if (n < maxEvents) outEvents[n++] = ev;
++                    rc = kFpErrProto;
++                } else {
++                    uint32_t emitPct = 100U;
++                    (void)gFpEnrollProgress.evaluateStep(false, true, e.ftx, 100U, &emitPct);
++                    FpEvent ev = {};
++                    ev.timestampNs = isrTsNs ? isrTsNs : nowNs();
++                    ev.type        = kFpEvtEnrollComplete;
++                    ev.fid         = newFid;
++                    ev.pct         = emitPct;
++                    ev.imgStatus   = e.imgStatus;
++                    ev.ftx         = e.ftx;
++                    ev.phase       = kFpPhaseCommit;
++                    if (n < maxEvents) outEvents[n++] = ev;
++                }
++                nextAct = kFpWorkNone;
++            } else if (rc == 0) {
++                uint32_t emitPct = 0U;
++                if (gFpEnrollProgress.evaluateStep(false, false, e.ftx, e.pct, &emitPct)) {
++                    FpEvent ev = {};
++                    ev.timestampNs = isrTsNs ? isrTsNs : nowNs();
++                    ev.type        = kFpEvtEnrollProgress;
++                    ev.pct         = emitPct;
++                    ev.imgStatus   = e.imgStatus;
++                    ev.ftx         = e.ftx;
++                    ev.phase       = kFpPhaseCapture;
++                    if (n < maxEvents) outEvents[n++] = ev;
++                    nextAct = kFpWorkWaitLiftThenRearm;
++                } else {
++                    // Non-effective frame (e.g. b13 line 34 img=22 ftc=2 ftx=0): re-arm without 0% regression!
++                    nextAct = kFpWorkRearmNow;
++                }
++            } else {
++                // P1-14: Commit or enroll failure -> close enroll, refresh regTable, emit kFpEvtError!
++                (void)s->enrollEnd();
++                (void)s->listTemplates();
++                FpEvent ev = {};
++                ev.timestampNs = isrTsNs ? isrTsNs : nowNs();
++                ev.type        = kFpEvtError;
++                ev.code        = static_cast<uint32_t>(rc);
++                ev.imgStatus   = e.imgStatus;
++                ev.ftx         = e.ftx;
++                ev.phase       = kFpPhaseCommit;
++                if (n < maxEvents) outEvents[n++] = ev;
++                nextAct = kFpWorkNone;
++            }
++        }
++        pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++    }
++
++    (void)fpReadSingleWCounter(0xF4U, &wcPost, &wcPostOk);
++    if (outWcDelta) {
++        if (&native_ufs_rpmb_cmd_ro && (!wcPreOk || !wcPostOk)) {
++            *outWcDelta = 0xFFFFFFFFU;
++        } else if (wcPreOk && wcPostOk && wcPost != wcPre) {
++            *outWcDelta = (wcPost > wcPre) ? (wcPost - wcPre) : 1U;
++        } else {
++            *outWcDelta = 0U;
++        }
++    }
++    if (outCount) *outCount = n;
++    if (outNextAction) *outNextAction = nextAct;
++    IOLockUnlock(gFpLock);
++    return rc;
++}
++
++// P0-30: Independent finger-lift polling using 0x0021(2) / 0x0011(2) ONLY!
++extern "C" int pdx_fp_bridge_poll_finger_lift(uint32_t *outImgStatus, uint32_t *outGpio40Lvl,
++                                              uint32_t *outLifted) {
++    if (outImgStatus) *outImgStatus = 0U;
++    if (outGpio40Lvl) *outGpio40Lvl = 1U;
++    if (outLifted)    *outLifted    = 0U;
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++    F2Session *s = gF2;
++    int rc = kFpErrNoDev;
++    uint32_t img = 16U;
++    uint32_t g40 = 1U;
++    if (s && s->initialized) {
++        if (s->verifyActive) {
++            rc = s->verifyStep(F2SubCmd::VerifyStepOff);
++            img = s->lastVerify.imgStatus;
++        } else if (s->enrollActive) {
++            rc = s->enrollStep(F2SubCmd::EnrollStepOff);
++            img = s->lastEnroll.imgStatus;
++        }
++        g40 = fpReadGpio40LvlSafe();
++        pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++    }
++    const bool lifted = pdx_fp_bridge::fpIsIndependentFingerLiftConfirmed(kFpPhaseWaitLift, rc, img, g40);
++    if (outImgStatus) *outImgStatus = img;
++    if (outGpio40Lvl) *outGpio40Lvl = g40;
++    if (outLifted)    *outLifted    = lifted ? 1U : 0U;
++    IOLockUnlock(gFpLock);
++    return rc;
++}
++
++extern "C" int pdx_fp_bridge_rearm_wot(uint32_t *outListenState) {
++    if (outListenState) *outListenState = kFpListenFailed;
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    F2Session *s = gF2;
++    int rc = kFpErrNoDev;
++    if (s && s->initialized) {
++        if (s->verifyActive) {
++            rc = fpBridgeArmVerifyLocked(s, outListenState);
++        } else if (s->enrollActive) {
++            rc = fpBridgeArmEnrollLocked(s, outListenState);
++        }
++        pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++    }
++    IOLockUnlock(gFpLock);
++    return rc;
++}
++
++extern "C" int pdx_fp_bridge_finish_verify_after_lift(void) {
++    if (!fpEnsureLock()) return kFpErrNoMem;
++    IOLockLock(gFpLock);
++    __atomic_store_n(&gFpBridgeWotDispatchEn, 0U, __ATOMIC_RELEASE);
++    F2Session *s = gF2;
++    int rc = 0;
++    if (s && s->initialized && s->verifyActive) {
++        rc = s->verifyEnd();
++        pdx_fp_bridge::fpSecureZero(s->rspBuf, sizeof(s->rspBuf));
++    }
++    IOLockUnlock(gFpLock);
++    return rc;
++}
+diff -ruN orig/pdxpower/PdxFpF2Core.h patched/pdxpower/PdxFpF2Core.h
+--- orig/pdxpower/PdxFpF2Core.h	2026-12-20 19:12:15.999903000 +0800
++++ patched/pdxpower/PdxFpF2Core.h	2026-12-21 02:53:34.137445407 +0800
+@@ -751,6 +751,8 @@
+     const char          *lastStage = "idle";
+ 
+     F2RegTable           regTable = {};
++    bool                 regTableLoaded = false; // P1-18 (R6): regTable reflects a successful 0x01022005 read
++    uint32_t             preEnrollFids[kMaxTemplates] = {};
+     F2EnrollStepResult   lastEnroll = {};
+     F2VerifyStepResult   lastVerify = {};
+ 
+@@ -1211,6 +1213,11 @@
+         rc = ensureSpiPower(true);
+         if (rc != 0) return rc;
+ 
++        // P1-13: Snapshot existing 0x01022005 registration table BEFORE enroll so reused
++        // lower slots can be identified by exact set-difference after commit!
++        (void)listTemplates();
++        memcpy(preEnrollFids, regTable.fids, sizeof(preEnrollFids));
++
+         lastStage = "enroll_start";
+         size_t plen = 0, rlen = 0;
+         int32_t nret = -1;
+@@ -1276,24 +1283,60 @@
+             if (s != 0) return s;
+             s = sendEgisCmd(kBixCmdEnrollExec, reqBuf, static_cast<uint32_t>(plen), 1024ULL, &rlen, &nret);
+             if (s != 0) return s;
+-            // Stock bix_agent L4083: commit ONLY succeeds when BOTH transport rc==0 AND RET+0x00 (errCode)==0!
++            // Stock bix_agent L4083 + P1-14: fail-closed commit verification.
++            // Missing/malformed RET TLV OR non-zero RET+0x00 errCode MUST fail & refresh regTable!
+             F2EnrollStepResult commitRet = {};
+-            (void)f2ParseEnrollRet11Response(rspBuf, rlen, &commitRet);
+-            res.commitErr = commitRet.hasRet ? commitRet.errCode : 0;
+-            if (commitRet.hasRet && commitRet.errCode != 0) {
+-                res.errCode = commitRet.errCode;
++            const int parseRc = f2ParseEnrollRet11Response(rspBuf, rlen, &commitRet);
++            if (parseRc != 0 || !commitRet.hasRet) {
++                res.commitErr = kFpErrProto;
++                res.errCode   = kFpErrProto;
+                 res.committed = false;
++                (void)listTemplates();
+                 return kFpErrProto;
+             }
+-            res.committed = true;
+-            if (listTemplates() == 0) {
++            res.commitErr = commitRet.errCode;
++            if (commitRet.errCode != 0) {
++                res.errCode   = commitRet.errCode;
++                res.committed = false;
++                (void)listTemplates();
++                return kFpErrProto;
++            }
++            const int listRc = listTemplates();
++            if (listRc != 0) {
++                res.commitErr = listRc;
++                res.errCode   = listRc;
++                res.committed = false;
++                return listRc;
++            }
++            // P1-13: Identify newly committed fid via exact set-difference vs preEnrollFids
++            // (prevents mis-binding an older fid in a higher slot when a lower slot is reused!).
++            uint32_t newFid = 0U;
++            for (size_t i = 0; i < kMaxTemplates; ++i) {
++                const uint32_t cand = regTable.fids[i];
++                if (cand == 0U) continue;
++                bool existed = false;
++                for (size_t j = 0; j < kMaxTemplates; ++j) {
++                    if (preEnrollFids[j] == cand) { existed = true; break; }
++                }
++                if (!existed) {
++                    if (nextEnrollFid != 0U && cand == nextEnrollFid) { newFid = cand; break; }
++                    newFid = cand;
++                }
++            }
++            if (newFid == 0U && nextEnrollFid != 0U) {
+                 for (size_t i = 0; i < kMaxTemplates; ++i) {
+-                    if (regTable.fids[i] != 0U) res.fid = regTable.fids[i];
++                    if (regTable.fids[i] == nextEnrollFid) { newFid = nextEnrollFid; break; }
+                 }
+             }
+-            if (res.fid == 0U && nextEnrollFid != 0U) {
+-                res.fid = nextEnrollFid;
++            if (newFid == 0U) {
++                // State inconsistency: TA returned RET err==0 yet 0x01022005 shows no new fid!
++                res.commitErr = kFpErrProto;
++                res.errCode   = kFpErrProto;
++                res.committed = false;
++                return kFpErrProto;
+             }
++            res.fid = newFid;
++            res.committed = true;
+             return 0;
+         };
+ 
+@@ -1558,13 +1601,16 @@
+             // Empty DB may return non-zero from TZ before first enroll; treat as empty table if 0 files
+             if (vfs.stats().fileCount == 0U) {
+                 regTable = {};
++                regTableLoaded = true;
+                 lastRc = 0;
+                 return 0;
+             }
++            regTableLoaded = false;
+             lastRc = rc;
+             return rc;
+         }
+         rc = f2ParseRegTable01022005(rspBuf, rlen, &regTable);
++        regTableLoaded = (rc == 0);
+         lastRc = rc;
+         return rc;
+     }
+diff -ruN orig/stage3_display_builder.py patched/stage3_display_builder.py
+--- orig/stage3_display_builder.py	2026-12-19 18:43:37.717904431 +0800
++++ patched/stage3_display_builder.py	2026-12-21 02:53:34.143803450 +0800
+@@ -1926,6 +1926,8 @@
+               (power / 'PdxBattery.cpp', out_dir / 'PdxBattery.o', True, 'PdxBattery.cpp'),
+               (power / 'PdxPowerControl.cpp', out_dir / 'PdxPowerControl.o', False, None)]
+     units.append((power / 'PdxFpF1Probe.cpp', out_dir / 'pdx-PdxFpF1Probe.o', False, None))
++    # NM-FP-F3a: PdxFpService + PdxFpUserClient (late unit: static initializer run via pdx_fp_bridge_publish_service()).
++    units.append((power / 'PdxFpUserClient.cpp', out_dir / 'pdx-PdxFpUserClient.o', True, 'PdxFpUserClient.cpp'))
+     # NM-R50: speaker path (pdxaudio/, ported from sheng's AudioProbe with the PDX234 CS35L45 pair); no static constructors.
+     audio = Path(__file__).resolve().parent / 'pdxaudio'
+     for stem in ('GeniI2c', 'ShengGpr', 'ShengAudioReach', 'PdxCs35l45'):
+diff -ruN orig/stage3_touch_builder.py patched/stage3_touch_builder.py
+--- orig/stage3_touch_builder.py	2026-12-10 22:23:17.284681100 +0800
++++ patched/stage3_touch_builder.py	2026-12-21 02:53:34.145579750 +0800
+@@ -404,6 +404,8 @@
+ int native_hid_input_test_gesture(unsigned, unsigned, unsigned, unsigned, unsigned);
+ uint32_t native_hid_input_test_gesture_active(void);
+ void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
++int  pdx_fp_should_suppress_pwr_sleep(uint64_t eventNs, uint32_t holdDurationMs) __attribute__((weak_import));
++void pdx_fp_note_pwr_key_event(int pressed, uint64_t eventNs) __attribute__((weak_import));
+ void native_hid_input_observed(unsigned event, int result);
+ void native_hid_live_checkpoint(IOService *device);
+ extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
+@@ -698,6 +700,12 @@
+     bool reportRetry = false;
+     bool cachedDriver = false;
+     bool firstDelivered = false;
++    bool pwrHeld = false;
++    bool pwrSuppressed = false;
++    uint8_t lastRawMask = 0;
++    uint8_t lastSentMask = 0;
++    uint64_t pwrDownNs = 0;
++    uint64_t pwrDownAbs = 0;
+ 
+     void sendWakePulse() {{
+         static const uint8_t down[2] = {{0x04, 0x02}};
+@@ -845,9 +853,65 @@
+     static IOReturn buttonAction(OSObject *owner, void *arg0, void *, void *, void *) {{
+         NativeHidInput *self = OSDynamicCast(NativeHidInput, owner);
+         if (!self || !self->running) return kIOReturnBadArgument;
+-        const uint8_t mask = (uint8_t)((uintptr_t)arg0 & 0x0fu);
++        uint8_t mask = (uint8_t)((uintptr_t)arg0 & 0x0fu);
++        self->lastRawMask = mask;
++        const uint64_t nowAbs = mach_absolute_time();
++        uint64_t nowNs = 0;
++        absolutetime_to_nanoseconds(nowAbs, &nowNs);
+         const bool blOff = (&native_sony_oled_stats && native_sony_oled_stats[0] >= 3 && native_sony_oled_stats[2] == 0);
+-        if ((mask & 0x02u) && (native_legacy_display_sleeping || blOff)) {{
++        const bool sleepingNow = (native_legacy_display_sleeping != 0u) || blOff;
++        const bool pwrNow = (mask & 0x02u) != 0u;
++        if (pwrNow && !self->pwrHeld) {{
++            self->pwrHeld = true;
++            self->pwrDownNs = nowNs;
++            self->pwrDownAbs = nowAbs;
++            if (&pdx_fp_note_pwr_key_event) pdx_fp_note_pwr_key_event(1, nowNs);
++            if (!sleepingNow && &pdx_fp_should_suppress_pwr_sleep &&
++                pdx_fp_should_suppress_pwr_sleep(nowNs, 0u)) {{
++                self->pwrSuppressed = true;
++                /* P1-35: <=50 ms polling approaching exact 1000 ms threshold (zero 20 ms floor). */
++                if (self->timer) self->timer->setTimeoutMS(50);
++            }}
++        }} else if (!pwrNow && self->pwrHeld) {{
++            const uint64_t heldNs = (self->pwrDownNs && nowNs >= self->pwrDownNs) ? (nowNs - self->pwrDownNs) : 0ULL;
++            const uint64_t downAbs = self->pwrDownAbs;
++            self->pwrHeld = false;
++            self->pwrDownNs = 0;
++            self->pwrDownAbs = 0;
++            if (&pdx_fp_note_pwr_key_event) pdx_fp_note_pwr_key_event(0, nowNs);
++            if (self->pwrSuppressed) {{
++                self->pwrSuppressed = false;
++                if (heldNs >= 1000000000ULL) {{
++                    /* P1-35 jitter immunity: even if timer tick was delayed 1..50 ms and release
++                     * arrived at 1000..1005 ms, emit Power-Down FIRST then fall through to release! */
++                    const uint32_t holdMs = (uint32_t)(heldNs / 1000000ULL);
++                    if (&pdx_fp_should_suppress_pwr_sleep) (void)pdx_fp_should_suppress_pwr_sleep(nowNs, holdMs);
++                    const uint8_t downMask = (uint8_t)(mask | 0x02u);
++                    self->lastSentMask = downMask;
++                    const uint8_t downRep[2] = {{ 0x04u, downMask }};
++                    if (IOBufferMemoryDescriptor *dd = IOBufferMemoryDescriptor::withBytes(downRep, sizeof(downRep), kIODirectionNone)) {{
++                        /* P1-35 (R6): stamp the deferred Down with the REAL press time so the
++                         * Down/Up pair spans the true >=1000 ms hold, not a ~0 ms tap. */
++                        (void)self->handleReportWithTime(downAbs ? downAbs : nowAbs, dd, kIOHIDReportTypeInput, 0);
++                        dd->release();
++                    }}
++                }} else {{
++                    /* Short press release: only skip report when no concurrent volume button changed! */
++                    if (mask == self->lastSentMask) return kIOReturnSuccess;
++                }}
++            }}
++        }} else if (self->pwrSuppressed && pwrNow) {{
++            const uint64_t heldNs = (self->pwrDownNs && nowNs >= self->pwrDownNs) ? (nowNs - self->pwrDownNs) : 0ULL;
++            if (heldNs >= 1000000000ULL) {{
++                self->pwrSuppressed = false;
++                if (&pdx_fp_should_suppress_pwr_sleep) (void)pdx_fp_should_suppress_pwr_sleep(nowNs, (uint32_t)(heldNs / 1000000ULL));
++            }}
++        }}
++        if (self->pwrSuppressed && pwrNow) {{
++            mask &= (uint8_t)~0x02u;
++            if (mask == self->lastSentMask) return kIOReturnSuccess;
++        }}
++        if ((mask & 0x02u) && sleepingNow) {{
+             if (IOPMrootDomain *pm = IOService::getPMRootDomain()) {{
+                 pm->wakeFromDoze();
+                 pm->requestUserActive(self, "PowerButton");
+@@ -858,6 +922,7 @@
+             printf("[sony-touch-hid] power wake requested via IOPMrootDomain (sleep_seq=%u sleeping=%u bl_off=%d)\\n",
+                    native_legacy_sleep_requests, native_legacy_display_sleeping, blOff ? 1 : 0);
+         }}
++        self->lastSentMask = mask;
+         const uint8_t report[2] = {{ 0x04u, mask }};
+         IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+         if (!desc) return kIOReturnNoMemory;
+@@ -877,10 +942,33 @@
+         if (!self || !self->running) return;
+         native_hid_live_checkpoint(self);
+         (void)self->hasEventDriverCached();
++        if (self->pwrHeld && self->pwrSuppressed) {{
++            uint64_t tNs = 0;
++            absolutetime_to_nanoseconds(mach_absolute_time(), &tNs);
++            const uint64_t heldNs = (self->pwrDownNs && tNs >= self->pwrDownNs) ? (tNs - self->pwrDownNs) : 0ULL;
++            if (heldNs >= 1000000000ULL) {{
++                self->pwrSuppressed = false;
++                if (&pdx_fp_should_suppress_pwr_sleep) (void)pdx_fp_should_suppress_pwr_sleep(tNs, (uint32_t)(heldNs / 1000000ULL));
++                const uint8_t outMask = (uint8_t)(self->lastRawMask | 0x02u);
++                self->lastSentMask = outMask;
++                const uint8_t pwrRep[2] = {{ 0x04u, outMask }};
++                if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(pwrRep, sizeof(pwrRep), kIODirectionNone)) {{
++                    /* P1-35 (R6): deferred Down carries the real press timestamp (hold duration preserved). */
++                    (void)self->handleReportWithTime(self->pwrDownAbs ? self->pwrDownAbs : mach_absolute_time(), d, kIOHIDReportTypeInput, 0);
++                    d->release();
++                }}
++            }} else if (source) {{
++                const uint64_t remNs = 1000000000ULL - heldNs;
++                uint32_t remMs = (uint32_t)((remNs + 999999ULL) / 1000000ULL);
++                if (remMs == 0u) remMs = 1u;
++                if (remMs > 50u) remMs = 50u;
++                source->setTimeoutMS(remMs);
++            }}
++        }}
+         if (self->reportRetry || native_touch_seq != self->lastSeq) {{
+             self->touchSend();
+         }}
+-        if (!self->reportRetry && source) {{
++        if (!self->reportRetry && !(self->pwrHeld && self->pwrSuppressed) && source) {{
+             source->setTimeoutMS(self->cachedDriver ? 1000 : 100);
+         }}
+     }}
+@@ -935,6 +1023,12 @@
+ 
+     void stop(IOService *provider) override {{
+         running = false;
++        pwrHeld = false;
++        pwrSuppressed = false;
++        pwrDownNs = 0;
++        pwrDownAbs = 0;
++        lastRawMask = 0;
++        lastSentMask = 0;
+         native_touch_set_sink(nullptr, nullptr);
+         if (&native_buttons_set_sink) native_buttons_set_sink(nullptr, nullptr);
+         if (timer) {{

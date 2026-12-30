@@ -1,0 +1,65 @@
+# External source repositories referenced by Sony Xperia 1 V (PDX234 / SM8550) 16K B4r8.
+# Format aligns with UniXNU official board feeds.toml ([[source]]).
+# Upstream HEAD revisions were verified via GitHub API on 2026-12-30.
+
+[[source]]
+kind = "core"
+name = "unixnu"
+git = "https://github.com/UniXNU/UniXNU.git"
+commit = "bd69c18"
+note = "Upstream HEAD on 2026-12-30; docs-only bump over 16K base snapshot."
+
+[[source]]
+kind = "soc"
+name = "sm8550"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "e595ea04228e89752c1081a75bdcdbc513c473d9"
+note = "Matches UniXNU-sheng pin; prior PDX234 4K parity anchored at a9f45dc."
+
+[[source]]
+kind = "reference"
+name = "sheng"
+git = "https://github.com/UniXNU/UniXNU-sheng.git"
+commit = "d08f67e"
+note = "Official SM8550 16K/4K hybrid reference board."
+
+[[source]]
+kind = "reference"
+name = "fuxi"
+git = "https://github.com/UniXNU/UniXNU-fuxi.git"
+commit = "b829e46"
+note = "Official SM8550 iOS 27.0.1 (24A446) reference board."
+
+[[source]]
+kind = "driver"
+name = "native-metal"
+git = "https://github.com/UniXNU/NativeMetal.git"
+commit = "19d7e70"
+upstream_head = "2ff51c4"
+local_patch = "patches/native-metal/pdx234-19d7e70.patch"
+legacy_4k_patch = "patches/native-metal/native-metal-r83-24d1597.diff"
+note = "PDX234 16K B4r8 builds against 19d7e70 + local patch; upstream HEAD includes PR #155."
+
+[[source]]
+kind = "driver"
+name = "ath12k-wifi"
+git = "https://github.com/UniXNU/Ath12kWifi.git"
+commit = "aa9a1b0"
+upstream_head = "247804b"
+in_tree_path = "drivers/ath12k-wifi"
+local_patch = "patches/ath12k/ath12k-pdx234-intree-delta.patch"
+note = "In-tree snapshot includes PDX234 known-freq & TX ring updates; upstream HEAD adds PR #31."
+
+[[source]]
+kind = "driver"
+name = "gop-framebuffer"
+git = "https://github.com/UniXNU/GopFramebuffer.git"
+commit = "9c23b50"
+note = "DPU4 / display reference for drivers/dpu4/."
+
+[[source]]
+kind = "driver"
+name = "qcom-sdx70-baseband"
+git = "https://github.com/UniXNU/QcomSdx70Baseband.git"
+commit = "2aeb17b"
+note = "QRTR 256-flow reference; PDX234 B4r8 baseband/IMS lives in drivers/pdxpower/."

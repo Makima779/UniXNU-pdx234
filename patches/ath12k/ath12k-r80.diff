@@ -1,0 +1,825 @@
+--- a/deps/linux/drivers/net/wireless/ath/ath12k/dp_peer.h	2026-12-03 00:49:52.136212792 +0800
++++ b/out/ath12k-src/dp_peer.h	2026-12-19 20:12:40.559350795 +0800
+@@ -116,6 +116,9 @@
+ 	u32 tx_retry_count;
+ };
+ 
++void ath12k_dp_link_peer_detach_locked(struct ath12k_dp *dp,
++				       struct ath12k_dp_hw *dp_hw,
++				       struct ath12k_dp_link_peer *peer);
+ void ath12k_dp_link_peer_unmap_event(struct ath12k_base *ab, u16 peer_id);
+ void ath12k_dp_link_peer_map_event(struct ath12k_base *ab, u8 vdev_id, u16 peer_id,
+ 				   u8 *mac_addr, u16 ast_hash, u16 hw_peer_id);
+--- a/deps/linux/drivers/net/wireless/ath/ath12k/dp_peer.c	2026-12-03 00:49:52.136212792 +0800
++++ b/out/ath12k-src/dp_peer.c	2026-12-19 20:12:40.561292862 +0800
+@@ -148,6 +148,17 @@
+ 	ath12k_dbg(ab, ATH12K_DBG_DP_HTT, "htt peer unmap vdev %d peer %pM id %d\n",
+ 		   peer->vdev_id, peer->addr, peer_id);
+ 
++	if (peer->dp_peer) {
++		struct ath12k *ar;
++
++		rcu_read_lock();
++		ar = ath12k_mac_get_ar_by_vdev_id(ab, peer->vdev_id);
++		ath12k_dp_link_peer_detach_locked(dp,
++						  (ar && ath12k_ar_to_ah(ar)) ? &ath12k_ar_to_ah(ar)->dp_hw : NULL,
++						  peer);
++		rcu_read_unlock();
++	}
++
+ 	ath12k_dp_link_peer_free(peer);
+ 	wake_up(&ab->peer_mapping_wq);
+ 
+@@ -187,6 +198,38 @@
+ 		list_add(&peer->list, &dp->peers);
+ 		wake_up(&ab->peer_mapping_wq);
+ 		ewma_avg_rssi_init(&peer->avg_rssi);
++	} else if (peer->peer_id != peer_id || peer->ast_hash != ast_hash ||
++		   peer->hw_peer_id != hw_peer_id) {
++		int old_peer_id = peer->peer_id;
++
++		peer->peer_id = peer_id;
++		peer->ast_hash = ast_hash;
++		peer->hw_peer_id = hw_peer_id;
++		if (peer->dp_peer && !peer->dp_peer->is_mlo) {
++			rcu_read_lock();
++			ar = ath12k_mac_get_ar_by_vdev_id(ab, vdev_id);
++			if (ar && ath12k_ar_to_ah(ar)) {
++				struct ath12k_dp_hw *dp_hw = &ath12k_ar_to_ah(ar)->dp_hw;
++				struct ath12k_dp_peer *dp_peer = peer->dp_peer;
++
++				spin_lock_bh(&dp_hw->peer_lock);
++				if (old_peer_id >= 0 && old_peer_id < ATH12K_DP_PEER_ID_INVALID) {
++					u16 old_idx = ath12k_dp_peer_get_peerid_index(dp, old_peer_id);
++
++					if (rcu_access_pointer(dp_hw->dp_peers[old_idx]) == dp_peer)
++						rcu_assign_pointer(dp_hw->dp_peers[old_idx], NULL);
++				}
++				if (peer_id < ATH12K_DP_PEER_ID_INVALID) {
++					u16 new_idx = ath12k_dp_peer_get_peerid_index(dp, peer_id);
++
++					dp_peer->peer_id = peer_id;
++					rcu_assign_pointer(dp_hw->dp_peers[new_idx], dp_peer);
++				}
++				spin_unlock_bh(&dp_hw->peer_lock);
++			}
++			rcu_read_unlock();
++		}
++		wake_up(&ab->peer_mapping_wq);
+ 	}
+ 	ath12k_dbg(ab, ATH12K_DBG_DP_HTT, "htt peer map vdev %d peer %pM id %d\n",
+ 		   vdev_id, mac_addr, peer_id);
+@@ -419,7 +462,7 @@
+ 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
+ 			 "ath12k dp peer find by peerid index called without rcu lock");
+ 
+-	if (!peer_id || peer_id >= ATH12K_DP_PEER_ID_INVALID)
++	if (peer_id >= ATH12K_DP_PEER_ID_INVALID)
+ 		return NULL;
+ 
+ 	index = ath12k_dp_peer_get_peerid_index(dp, peer_id);
+@@ -559,8 +602,26 @@
+ 	 * Set peer_id in dp_peer for non-mlo client, peer_id for mlo client is
+ 	 * set during dp_peer create
+ 	 */
+-	if (!dp_peer->is_mlo)
++	if (peer->peer_id < 0 || peer->peer_id >= ATH12K_DP_PEER_ID_INVALID ||
++	    peer->link_id >= ATH12K_NUM_MAX_LINKS ||
++	    hw_link_id >= ATH12K_GROUP_MAX_RADIO) {
++		ath12k_warn(dp, "invalid peer assign params peer_id %d link_id %u hw_link_id %u\n",
++			    peer->peer_id, peer->link_id, hw_link_id);
++		ret = -EINVAL;
++		goto err_dp_peer;
++	}
++
++	if (!dp_peer->is_mlo) {
++		if (dp_peer->peer_id >= 0 &&
++		    dp_peer->peer_id < ATH12K_DP_PEER_ID_INVALID &&
++		    dp_peer->peer_id != peer->peer_id) {
++			u16 old_idx = ath12k_dp_peer_get_peerid_index(dp, dp_peer->peer_id);
++
++			if (rcu_access_pointer(dp_hw->dp_peers[old_idx]) == dp_peer)
++				rcu_assign_pointer(dp_hw->dp_peers[old_idx], NULL);
++		}
+ 		dp_peer->peer_id = peer->peer_id;
++	}
+ 
+ 	peer->dp_peer = dp_peer;
+ 	peer->hw_link_id = hw_link_id;
+@@ -609,38 +670,61 @@
+ 	return ret;
+ }
+ 
+-void ath12k_dp_link_peer_unassign(struct ath12k_dp *dp, struct ath12k_dp_hw *dp_hw,
+-				  u8 vdev_id, u8 *addr, u32 hw_link_id)
++void ath12k_dp_link_peer_detach_locked(struct ath12k_dp *dp,
++				       struct ath12k_dp_hw *dp_hw,
++				       struct ath12k_dp_link_peer *peer)
+ {
+ 	struct ath12k_dp_peer *dp_peer;
+-	struct ath12k_dp_link_peer *peer, *temp_peer;
++	struct ath12k_dp_link_peer *temp_peer;
+ 	u16 peerid_index;
+ 
+-	spin_lock_bh(&dp->dp_lock);
++	lockdep_assert_held(&dp->dp_lock);
+ 
+-	peer = ath12k_dp_link_peer_find_by_vdev_and_addr(dp, vdev_id, addr);
+-	if (!peer || !peer->dp_peer) {
+-		spin_unlock_bh(&dp->dp_lock);
++	if (!peer)
+ 		return;
+-	}
+-
+-	spin_lock_bh(&dp_hw->peer_lock);
+ 
+ 	dp_peer = peer->dp_peer;
+-	dp_peer->hw_links[peer->hw_link_id] = 0;
+-
+-	peerid_index = ath12k_dp_peer_get_peerid_index(dp, peer->peer_id);
++	if (dp_peer && dp_hw) {
++		spin_lock_bh(&dp_hw->peer_lock);
+ 
+-	rcu_assign_pointer(dp_peer->link_peers[peer->link_id], NULL);
++		if (peer->hw_link_id < ATH12K_GROUP_MAX_RADIO)
++			dp_peer->hw_links[peer->hw_link_id] = 0;
+ 
+-	rcu_assign_pointer(dp_hw->dp_peers[peerid_index], NULL);
++		if (peer->link_id < ATH12K_NUM_MAX_LINKS &&
++		    rcu_access_pointer(dp_peer->link_peers[peer->link_id]) == peer)
++			rcu_assign_pointer(dp_peer->link_peers[peer->link_id], NULL);
++
++		if (peer->peer_id >= 0 && peer->peer_id < ATH12K_DP_PEER_ID_INVALID) {
++			peerid_index = ath12k_dp_peer_get_peerid_index(dp, peer->peer_id);
++			if (rcu_access_pointer(dp_hw->dp_peers[peerid_index]) == dp_peer)
++				rcu_assign_pointer(dp_hw->dp_peers[peerid_index], NULL);
++		}
+ 
+-	spin_unlock_bh(&dp_hw->peer_lock);
++		spin_unlock_bh(&dp_hw->peer_lock);
++	}
++	peer->dp_peer = NULL;
+ 
+-	/* To handle roaming and split phy scenario */
+-	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
+-	if (temp_peer && temp_peer->hw_link_id == hw_link_id)
++	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, peer->addr);
++	if (temp_peer == peer)
+ 		ath12k_dp_link_peer_rhash_delete(dp, peer);
++}
++
++void ath12k_dp_link_peer_unassign(struct ath12k_dp *dp, struct ath12k_dp_hw *dp_hw,
++				  u8 vdev_id, u8 *addr, u32 hw_link_id)
++{
++	struct ath12k_dp_link_peer *peer;
++
++	(void)hw_link_id;
++
++	spin_lock_bh(&dp->dp_lock);
++
++	peer = ath12k_dp_link_peer_find_by_vdev_and_addr(dp, vdev_id, addr);
++	if (!peer || !peer->dp_peer) {
++		spin_unlock_bh(&dp->dp_lock);
++		return;
++	}
++
++	ath12k_dp_link_peer_detach_locked(dp, dp_hw, peer);
+ 
+ 	spin_unlock_bh(&dp->dp_lock);
+ 
+--- a/deps/linux/drivers/net/wireless/ath/ath12k/peer.c	2026-12-03 00:49:52.136212792 +0800
++++ b/out/ath12k-src/peer.c	2026-12-19 20:12:40.561493385 +0800
+@@ -39,6 +39,8 @@
+ 	struct ath12k_dp_link_peer *peer, *tmp;
+ 	struct ath12k_base *ab = ar->ab;
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	struct ath12k_dp_hw *dp_hw = ath12k_ar_to_ah(ar) ? &ath12k_ar_to_ah(ar)->dp_hw : NULL;
++	LIST_HEAD(freelist);
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
+@@ -50,11 +52,18 @@
+ 		ath12k_warn(ab, "removing stale peer %pM from vdev_id %d\n",
+ 			    peer->addr, vdev_id);
+ 
+-		ath12k_dp_link_peer_free(peer);
+-		ar->num_peers--;
++		ath12k_dp_link_peer_detach_locked(dp, dp_hw, peer);
++		list_move(&peer->list, &freelist);
++		if (ar->num_peers > 0)
++			ar->num_peers--;
+ 	}
+-
+ 	spin_unlock_bh(&dp->dp_lock);
++
++	if (!list_empty(&freelist)) {
++		synchronize_rcu();
++		list_for_each_entry_safe(peer, tmp, &freelist, list)
++			ath12k_dp_link_peer_free(peer);
++	}
+ }
+ 
+ static int ath12k_wait_for_peer_deleted(struct ath12k *ar, int vdev_id, const u8 *addr)
+--- a/deps/linux/drivers/net/wireless/ath/ath12k/dp.c	2026-12-03 00:49:52.134822483 +0800
++++ b/out/ath12k-src/dp.c	2026-12-19 20:12:40.566994989 +0800
+@@ -346,6 +346,10 @@
+ 	bank_config = ath12k_dp_arch_tx_get_vdev_bank_config(dp, arvif);
+ 
+ 	spin_lock_bh(&dp->tx_bank_lock);
++	if (!dp->bank_profiles) {
++		spin_unlock_bh(&dp->tx_bank_lock);
++		return DP_INVALID_BANK_ID;
++	}
+ 	/* TODO: implement using idr kernel framework*/
+ 	for (i = 0; i < dp->num_bank_profiles; i++) {
+ 		if (dp->bank_profiles[i].is_configured &&
+@@ -387,8 +391,13 @@
+ 
+ void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id)
+ {
++	if (!dp)
++		return;
++
+ 	spin_lock_bh(&dp->tx_bank_lock);
+-	dp->bank_profiles[bank_id].num_users--;
++	if (dp->bank_profiles && bank_id < dp->num_bank_profiles &&
++	    dp->bank_profiles[bank_id].num_users)
++		dp->bank_profiles[bank_id].num_users--;
+ 	spin_unlock_bh(&dp->tx_bank_lock);
+ }
+ 
+@@ -396,8 +405,13 @@
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+ 
++	if (!dp->bank_profiles)
++		return;
++	spin_lock_bh(&dp->tx_bank_lock);
+ 	kfree(dp->bank_profiles);
+ 	dp->bank_profiles = NULL;
++	dp->num_bank_profiles = 0;
++	spin_unlock_bh(&dp->tx_bank_lock);
+ }
+ 
+ static int ath12k_dp_init_bank_profiles(struct ath12k_base *ab)
+--- a/out/ath12k-src/dp_rx.c	2026-12-03 00:50:40.064134285 +0800
++++ b/out/ath12k-src/dp_rx.c	2026-12-19 20:12:40.571358207 +0800
+@@ -1167,7 +1167,7 @@
+ 
+ 	lockdep_assert_held(&dp->dp_lock);
+ 
+-	if (rxcb->peer_id)
++	if (rxcb->peer_id < ATH12K_DP_PEER_ID_INVALID)
+ 		peer = ath12k_dp_link_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
+ 
+ 	if (peer)
+@@ -1202,11 +1202,13 @@
+ 		break;
+ 	case RX_MSDU_START_PKT_TYPE_11N:
+ 		rx_status->encoding = RX_ENC_HT;
++		if (!nss || nss > 4)
++			nss = 1;
+ 		if (rate_mcs > ATH12K_HT_MCS_MAX) {
+ 			ath12k_warn(dp->ab,
+ 				    "Received with invalid mcs in HT mode %d\n",
+ 				     rate_mcs);
+-			break;
++			rate_mcs = ATH12K_HT_MCS_MAX;
+ 		}
+ 		rx_status->rate_idx = rate_mcs + (8 * (nss - 1));
+ 		if (sgi)
+@@ -1215,44 +1217,48 @@
+ 		break;
+ 	case RX_MSDU_START_PKT_TYPE_11AC:
+ 		rx_status->encoding = RX_ENC_VHT;
+-		rx_status->rate_idx = rate_mcs;
+ 		/* mac80211 accepts vendor VHT MCS 10/11; retain their NSS/BW. */
+ 		if (rate_mcs > 11) {
+ 			ath12k_warn(dp->ab,
+ 				    "Received with invalid mcs in VHT mode %d\n",
+ 				     rate_mcs);
+-			break;
++			rate_mcs = 11;
+ 		}
+-		rx_status->nss = nss;
++		rx_status->rate_idx = rate_mcs;
++		rx_status->nss = (nss && nss <= 8) ? nss : 1;
+ 		if (sgi)
+ 			rx_status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
+ 		rx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);
+ 		break;
+ 	case RX_MSDU_START_PKT_TYPE_11AX:
+-		rx_status->rate_idx = rate_mcs;
+-		if (rate_mcs > ATH12K_HE_MCS_MAX) {
++		/* Vendor 11ax 4096-QAM MCS 12/13 exceed mac80211's HE MCS cap (11).
++		 * Clamp instead of breaking with encoding=RX_ENC_LEGACY, which makes
++		 * mac80211/rx.c drop every 4096-QAM frame (rate_idx >= n_bitrates). */
++		if (rate_mcs > 13) {
+ 			ath12k_warn(dp->ab,
+ 				    "Received with invalid mcs in HE mode %d\n",
+ 				    rate_mcs);
+-			break;
++			rate_mcs = ATH12K_HE_MCS_MAX;
++		} else if (rate_mcs > ATH12K_HE_MCS_MAX) {
++			rate_mcs = ATH12K_HE_MCS_MAX;
+ 		}
+ 		rx_status->encoding = RX_ENC_HE;
+-		rx_status->nss = nss;
++		rx_status->rate_idx = rate_mcs;
++		rx_status->nss = (nss && nss <= 8) ? nss : 1;
+ 		rx_status->he_gi = ath12k_he_gi_to_nl80211_he_gi(sgi);
+ 		rx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);
+ 		break;
+ 	case RX_MSDU_START_PKT_TYPE_11BE:
+-		rx_status->rate_idx = rate_mcs;
+-
+ 		if (rate_mcs > ATH12K_EHT_MCS_MAX) {
+ 			ath12k_warn(dp->ab,
+ 				    "Received with invalid mcs in EHT mode %d\n",
+ 				    rate_mcs);
+-			break;
++			rate_mcs = ATH12K_EHT_MCS_MAX;
+ 		}
+ 
+ 		rx_status->encoding = RX_ENC_EHT;
+-		rx_status->nss = nss;
++		rx_status->rate_idx = rate_mcs;
++		rx_status->nss = (nss && nss <= 8) ? nss : 1;
+ 		rx_status->eht.gi = ath12k_mac_eht_gi_to_nl80211_eht_gi(sgi);
+ 		rx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);
+ 		break;
+--- a/out/ath12k-src/dp_htt.c	2026-12-03 00:50:39.240185442 +0800
++++ b/out/ath12k-src/dp_htt.c	2026-12-19 20:12:40.569177066 +0800
+@@ -248,13 +248,21 @@
+ 	 */
+ 
+ 	if (flags == WMI_RATE_PREAMBLE_HE && mcs > ATH12K_HE_MCS_MAX) {
+-		ath12k_warn(ab, "Invalid HE mcs %d peer stats",  mcs);
+-		return;
++		if (mcs <= 13) {
++			mcs = ATH12K_HE_MCS_MAX;
++		} else {
++			ath12k_warn(ab, "Invalid HE mcs %d peer stats",  mcs);
++			return;
++		}
+ 	}
+ 
+ 	if (flags == WMI_RATE_PREAMBLE_VHT && mcs > ATH12K_VHT_MCS_MAX) {
+-		ath12k_warn(ab, "Invalid VHT mcs %d peer stats",  mcs);
+-		return;
++		if (mcs <= 11) {
++			mcs = ATH12K_VHT_MCS_MAX;
++		} else {
++			ath12k_warn(ab, "Invalid VHT mcs %d peer stats",  mcs);
++			return;
++		}
+ 	}
+ 
+ 	if (flags == WMI_RATE_PREAMBLE_HT && (mcs > ATH12K_HT_MCS_MAX || nss < 1)) {
+--- a/out/ath12k-src/wifi7/dp_tx.c	2026-12-03 00:50:40.070670026 +0800
++++ b/out/ath12k-src/wifi7/dp_tx.c	2026-12-19 20:12:40.569473405 +0800
+@@ -649,24 +649,24 @@
+ 			txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+ 		break;
+ 	case HAL_TX_RATE_STATS_PKT_TYPE_11AC:
+-		if (ts->mcs > ATH12K_VHT_MCS_MAX) {
++		if (ts->mcs > 11) {
+ 			ath12k_warn(dp->ab, "Invalid VHT mcs index %d\n", ts->mcs);
+ 			return;
+ 		}
+ 
+-		txrate.mcs = ts->mcs;
++		txrate.mcs = ts->mcs > ATH12K_VHT_MCS_MAX ? ATH12K_VHT_MCS_MAX : ts->mcs;
+ 		txrate.flags = RATE_INFO_FLAGS_VHT_MCS;
+ 
+ 		if (ts->sgi)
+ 			txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+ 		break;
+ 	case HAL_TX_RATE_STATS_PKT_TYPE_11AX:
+-		if (ts->mcs > ATH12K_HE_MCS_MAX) {
++		if (ts->mcs > 13) {
+ 			ath12k_warn(dp->ab, "Invalid HE mcs index %d\n", ts->mcs);
+ 			return;
+ 		}
+ 
+-		txrate.mcs = ts->mcs;
++		txrate.mcs = ts->mcs > ATH12K_HE_MCS_MAX ? ATH12K_HE_MCS_MAX : ts->mcs;
+ 		txrate.flags = RATE_INFO_FLAGS_HE_MCS;
+ 		txrate.he_gi = ath12k_he_gi_to_nl80211_he_gi(ts->sgi);
+ 		break;
+--- a/out/ath12k-src/mac.c	2026-12-03 00:50:39.176628734 +0800
++++ b/out/ath12k-src/mac.c	2026-12-19 20:12:40.582101100 +0800
+@@ -5330,7 +5330,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = wait_for_completion_timeout(&ar->scan.started, 1 * HZ);
++	ret = wait_for_completion_timeout(&ar->scan.started, 3 * HZ);
+ 	if (ret == 0) {
+ 		ret = ath12k_scan_stop(ar);
+ 		if (ret)
+@@ -5684,7 +5684,7 @@
+ 		kfree(arg);
+ 	}
+ 
+-	if (ar->state_11d == ATH12K_11D_PREPARING &&
++	if (0 && !ret && ar->state_11d == ATH12K_11D_PREPARING &&
+ 	    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
+ 	    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE)
+ 		ath12k_mac_11d_scan_start(ar, arvif->vdev_id);
+@@ -10085,6 +10085,9 @@
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
++	/* Disabled: world regdb is preloaded and per-scan 11D offload
++	 * added a 4.88 s all-band stall to every scan. */
++	goto fin;
+ 	if (ar->regdom_set_by_user)
+ 		goto fin;
+ 
+@@ -10383,7 +10386,7 @@
+ 			goto err_peer_del;
+ 		}
+ 
+-		if (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&
++		if (0 && test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&
+ 		    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
+ 		    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE) {
+ 			reinit_completion(&ar->completed_11d_scan);
+--- a/out/ath12k-src/wmi.c	2026-12-03 00:50:39.227710252 +0800
++++ b/out/ath12k-src/wmi.c	2026-12-19 20:12:40.584584850 +0800
+@@ -2461,13 +2461,14 @@
+ 	/* setup commonly used values */
+ 	arg->scan_req_id = 1;
+ 	arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
+-	arg->dwell_time_active = 50;
++	arg->dwell_time_active = 30;
+ 	arg->dwell_time_active_2g = 0;
+-	arg->dwell_time_passive = 150;
++	arg->dwell_time_passive = 105;
+ 	arg->dwell_time_active_6g = 70;
+ 	arg->dwell_time_passive_6g = 70;
+-	arg->min_rest_time = 50;
+-	arg->max_rest_time = 500;
++	arg->min_rest_time = 25;
++	arg->max_rest_time = 100;
++	arg->adaptive_dwell_time_mode = WMI_SCAN_DWELL_MODE_CONSERVATIVE;
+ 	arg->repeat_probe_time = 0;
+ 	arg->probe_spacing_time = 0;
+ 	arg->idle_time = 0;
+--- a/deps/linux/drivers/net/wireless/ath/ath12k/core.c	2026-12-03 00:49:52.134822483 +0800
++++ b/out/ath12k-src/core.c	2026-12-19 20:12:40.585460768 +0800
+@@ -1549,9 +1549,33 @@
+ 			ath12k_warn(ar->ab,
+ 				    "pdev id %d failed set current country code: %d\n",
+ 				    i, ret);
++		else
++			lx_log(6, "wifi: firmware regulatory country applied -> %c%c", arg.alpha2[0], arg.alpha2[1]);
+ 	}
+ }
+ 
++void ath12k_nw_apply_country(struct ieee80211_hw *hw, const u8 alpha2[2])
++{
++	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
++	struct ath12k *ar = ah ? ath12k_ah_to_ar(ah, 0) : NULL;
++	struct ath12k_base *ab;
++
++	if (!ar || !ar->ab)
++		return;
++	ab = ar->ab;
++	spin_lock_bh(&ab->base_lock);
++	if (ab->new_alpha2[0] == alpha2[0] && ab->new_alpha2[1] == alpha2[1]) {
++		spin_unlock_bh(&ab->base_lock);
++		return;
++	}
++	ab->new_alpha2[0] = alpha2[0];
++	ab->new_alpha2[1] = alpha2[1];
++	spin_unlock_bh(&ab->base_lock);
++	ah->regd_updated = false;
++	lx_log(6, "wifi: regulatory country learned from beacon 11d IE -> %c%c", alpha2[0], alpha2[1]);
++	queue_work(ab->workqueue, &ab->update_11d_work);
++}
++
+ static void ath12k_core_post_reconfigure_recovery(struct ath12k_base *ab)
+ {
+ 	struct ath12k_hw_group *ag = ab->ag;
+--- a/src/nw_cfg80211_control.c	2026-12-03 00:42:47.992369644 +0800
++++ b/src/nw_cfg80211_control.c	2026-12-19 20:12:40.586780308 +0800
+@@ -72,8 +72,8 @@
+   size_t ie_offset = ssid_offset + (ssid_bytes / 33) * sizeof(struct cfg80211_ssid);
+   struct cfg80211_scan_request_int *request = kzalloc(ie_offset + ie_bytes, GFP_KERNEL);
+   if (!request) return -ENOMEM;
+-  request->req.ssids = (void *)((u8 *)request + ssid_offset);
+   request->req.n_ssids = ssid_bytes / 33;
++  request->req.ssids = request->req.n_ssids ? (void *)((u8 *)request + ssid_offset) : NULL;
+   for (unsigned i = 0; i < request->req.n_ssids; i++) {
+     if (ssids[i * 33] > IEEE80211_MAX_SSID_LEN) { kfree(request); return -EINVAL; }
+     request->req.ssids[i].ssid_len = ssids[i * 33];
+@@ -89,7 +89,7 @@
+     struct ieee80211_supported_band *supported = wiphy->bands[band];
+     if (!supported) continue;
+     request->req.rates[band] = (1U << supported->n_bitrates) - 1;
+-    if (freq_bytes) continue;
++    if (freq_bytes || band == NL80211_BAND_6GHZ) continue;
+     for (unsigned i = 0; i < supported->n_channels; i++)
+       if (!(supported->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
+         request->req.channels[request->req.n_channels++] = &supported->channels[i];
+@@ -111,13 +111,13 @@
+   size_t memory = 0; unsigned count = 0;
+   int result = 0;
+   rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);
++  cfg80211_bss_expire(rdev);
+   struct cfg80211_internal_bss *entry;
+   list_for_each_entry(entry, &rdev->bss_list, list) {
+     const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);
+-    if (!ies || !entry->pub.channel) continue;
+-    if (count == 256 || ies->len > 7800 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024) {
+-      result = -ENOBUFS; break;
+-    }
++    if (!ies || !entry->pub.channel || ies->len > 7800) continue;
++    if (count == 256 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024)
++      break;
+     struct bss_snapshot *item = kmalloc(sizeof(*item) + ies->len + 192, GFP_ATOMIC);
+     if (!item) { result = -ENOMEM; break; }
+     struct nw_control_builder b;
+@@ -388,7 +388,14 @@
+ int nw_cfg80211_begin_attempt(void) {
+   if (!owner || !primary) return -ENOTCONN;
+   if (!radio_enabled) return -ERFKILL;
+-  rtnl_lock(); dev_close(primary); generation++; snapshot_free();
++  rtnl_lock(); dev_close(primary); netif_carrier_off(primary); generation++; snapshot_free(); rtnl_unlock();
++  /* Drain deferred mac80211/ath12k teardown work and RCU callbacks before
++   * reopening the interface so band switches and reconnects start cleanly. */
++  lx_pump();
++  rcu_barrier();
++  rtnl_lock();
++  if (!owner || !primary) { rtnl_unlock(); return -ENOTCONN; }
++  if (!radio_enabled) { rtnl_unlock(); return -ERFKILL; }
+   int result = dev_open(primary, NULL); rtnl_unlock();
+   return result;
+ }
+@@ -396,10 +403,20 @@
+   if (!primary) return -ENODEV;
+   if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;
+   rtnl_lock();
+-  if (!enabled) { radio_enabled = false; dev_close(primary); }
++  if (!enabled) {
++    radio_enabled = false;
++    dev_close(primary);
++    netif_carrier_off(primary);
++    generation++;
++    snapshot_free();
++    rtnl_unlock();
++    lx_pump();
++    rcu_barrier();
++    return 0;
++  }
+   generation++; snapshot_free();
+-  int result = enabled ? dev_open(primary, NULL) : 0;
+-  if (enabled) radio_enabled = result == 0;
++  int result = dev_open(primary, NULL);
++  radio_enabled = result == 0;
+   rtnl_unlock(); return result;
+ }
+ static void ready(struct work_struct *work) {
+--- a/src/nw_mainline.c	2026-12-03 00:42:47.992369644 +0800
++++ b/src/nw_mainline.c	2026-12-19 20:12:40.589398800 +0800
+@@ -39,9 +39,97 @@
+ struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled;
+                    u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX]; u8 scan_frequency_count; };
+ static struct ui_request ui;
++static struct ui_request queued_scan;
+ static struct { bool pending, enabled; unsigned revision; } radio;
+ static u64 scan_deadline;
+-static bool scan_waiting;
++static bool scan_waiting, active_scan_unscoped;
++#define KNOWN_FREQ_MAX 64
++#define KNOWN_FREQ_TTL_MS 600000ULL
++struct known_freq_entry {
++  u8 bssid[ETH_ALEN];
++  u8 ssid[32];
++  u8 ssid_len;
++  u32 freq_mhz;
++  int signal_dbm;
++  u64 seen_ms;
++};
++static struct known_freq_entry known_freqs[KNOWN_FREQ_MAX];
++static unsigned known_freq_count;
++static u8 g_passive_11d_cc[2];
++__attribute__((weak)) void ath12k_nw_apply_country(struct ieee80211_hw *hw, const u8 alpha2[2]) {
++  (void)hw; (void)alpha2;
++}
++static void known_freq_record_locked(const u8 *bssid, const u8 *ssid, u8 ssid_len, u32 freq_mhz, int signal_dbm, u64 now_ms) {
++  if (!bssid || !freq_mhz || ssid_len > 32) return;
++  unsigned idx = known_freq_count;
++  for (unsigned i = 0; i < known_freq_count; i++) {
++    if (ether_addr_equal(known_freqs[i].bssid, bssid)) { idx = i; break; }
++  }
++  if (idx == KNOWN_FREQ_MAX) {
++    idx = 0;
++    for (unsigned i = 1; i < KNOWN_FREQ_MAX; i++)
++      if (known_freqs[i].seen_ms < known_freqs[idx].seen_ms) idx = i;
++  } else if (idx == known_freq_count) {
++    known_freq_count++;
++  }
++  memcpy(known_freqs[idx].bssid, bssid, ETH_ALEN);
++  if (ssid && ssid_len) {
++    memcpy(known_freqs[idx].ssid, ssid, ssid_len);
++    known_freqs[idx].ssid_len = ssid_len;
++  }
++  known_freqs[idx].freq_mhz = freq_mhz;
++  known_freqs[idx].signal_dbm = signal_dbm;
++  known_freqs[idx].seen_ms = now_ms;
++}
++static u32 known_freq_lookup_locked(const u8 *ssid, size_t length, const u8 *address, u64 now_ms) {
++  int best_signal = -200;
++  u32 best_freq = 0;
++  for (unsigned i = 0; i < known_freq_count; i++) {
++    const struct known_freq_entry *e = &known_freqs[i];
++    if (!e->freq_mhz) continue;
++    if (now_ms > e->seen_ms && now_ms - e->seen_ms > KNOWN_FREQ_TTL_MS) continue;
++    if (address) {
++      if (!ether_addr_equal(address, e->bssid)) continue;
++      return e->freq_mhz;
++    }
++    if (e->ssid_len == length && !memcmp(e->ssid, ssid, length) && e->signal_dbm > best_signal) {
++      best_signal = e->signal_dbm;
++      best_freq = e->freq_mhz;
++    }
++  }
++  return best_freq;
++}
++static void apply_country_from_scan(struct net_device *dev) {
++  if (!dev || !dev->ieee80211_ptr || !dev->ieee80211_ptr->wiphy || g_passive_11d_cc[0]) return;
++  struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy);
++  if (!hw) return;
++  u8 cc[2] = {0, 0};
++  int best = -200;
++  lx_shared_spin_lock(&boundary_lock);
++  for (unsigned i = 0; i < bss_count; i++) {
++    const struct nw_bss_info *b = &bsses[i];
++    if (b->signal_dbm <= best) continue;
++    for (unsigned o = 0; o + 2 <= b->ie_len && o + 2 + b->ie[o + 1] <= b->ie_len; o += 2 + b->ie[o + 1]) {
++      if (b->ie[o] == WLAN_EID_COUNTRY && b->ie[o + 1] >= 2 &&
++          b->ie[o + 2] >= 'A' && b->ie[o + 2] <= 'Z' &&
++          b->ie[o + 3] >= 'A' && b->ie[o + 3] <= 'Z' &&
++          !(b->ie[o + 2] == 'X' && b->ie[o + 3] == 'X')) {
++        cc[0] = b->ie[o + 2]; cc[1] = b->ie[o + 3]; best = b->signal_dbm; break;
++      }
++    }
++  }
++  lx_shared_spin_unlock(&boundary_lock);
++  if (cc[0] && cc[1]) {
++    g_passive_11d_cc[0] = cc[0]; g_passive_11d_cc[1] = cc[1];
++    ath12k_nw_apply_country(hw, cc);
++  }
++}
++static void promote_queued_scan_locked(void) {
++  if (queued_scan.operation != NW_CONTROL_SCAN_REQUEST || ui.operation ||
++      !radio.enabled || radio.pending || status.state >= NW_STA_AUTH) return;
++  ui = queued_scan; memzero_explicit(&queued_scan, sizeof(queued_scan));
++  active_scan_unscoped = false; scan_waiting = true; scan_deadline = lx_now_ms() + 15000;
++}
+ static u64 join_deadline;
+ static bool join_waiting;
+ struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context; nw_packet_reader reader; void (*release)(void *); u8 bytes[]; };
+@@ -68,7 +156,9 @@
+ static void scan_snapshot(struct net_device *dev) {
+   struct cfg80211_registered_device *rdev = wiphy_to_rdev(dev->ieee80211_ptr->wiphy);
+   struct cfg80211_internal_bss *entry;
+-  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock); lx_shared_spin_lock(&boundary_lock);
++  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);
++  cfg80211_bss_expire(rdev);
++  lx_shared_spin_lock(&boundary_lock);
+   bss_count = 0;
+   u64 now = lx_boottime_ns() / 1000000ULL;
+   list_for_each_entry(entry, &rdev->bss_list, list) {
+@@ -87,6 +177,7 @@
+     out->ie_len = min_t(size_t, ies->len, sizeof(out->ie)); memcpy(out->ie, ies->data, out->ie_len);
+     const struct element *ssid = cfg80211_find_elem(WLAN_EID_SSID, ies->data, ies->len);
+     if (ssid && ssid->datalen <= 32) { out->ssid_len = ssid->datalen; memcpy(out->ssid, ssid->data, ssid->datalen); }
++    known_freq_record_locked(out->bssid, out->ssid, out->ssid_len, out->freq_mhz, out->signal_dbm, now);
+   }
+   nw_wifi_stats.bss_seen = bss_count;
+   lx_shared_spin_unlock(&boundary_lock); spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();
+@@ -130,8 +221,15 @@
+   struct net_device *dev = nw_cfg80211_primary();
+   uint32_t value; size_t length;
+   if (operation == NW_CONTROL_SCAN_DONE) {
+-    if (dev) scan_snapshot(dev);
+-    lx_shared_spin_lock(&boundary_lock); scan_waiting = false; if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE; lx_shared_spin_unlock(&boundary_lock);
++    if (dev) {
++      scan_snapshot(dev);
++      apply_country_from_scan(dev);
++    }
++    lx_shared_spin_lock(&boundary_lock);
++    scan_waiting = false; active_scan_unscoped = false;
++    if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
++    promote_queued_scan_locked();
++    lx_shared_spin_unlock(&boundary_lock);
+     nw_wifi_stats.scans++; if (nw_events.scan_done) nw_events.scan_done(); return;
+   }
+   lx_shared_spin_lock(&boundary_lock);
+@@ -158,6 +256,9 @@
+     for (unsigned i = 0; i < bss_count; i++) if (ether_addr_equal(bsses[i].bssid, status.bssid)) { status.signal_dbm = bsses[i].signal_dbm; break; }
+     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_SIGNAL, &value) && (s32)value >= -127 && (s32)value < 0)
+       status.signal_dbm = (s32)value;
++    if (status.freq_mhz && status.ssid_len)
++      known_freq_record_locked(status.bssid, status.ssid, status.ssid_len, status.freq_mhz,
++                               status.signal_dbm ? status.signal_dbm : -60, lx_boottime_ns() / 1000000ULL);
+     break;
+   }
+   case NW_CONTROL_SET_PORT:
+@@ -194,7 +295,9 @@
+   }
+   case NW_CONTROL_REPORT_RESULT:
+     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_REASON, &value) && value == NW_CONTROL_SCAN_REQUEST) {
+-      scan_waiting = false; if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
++      scan_waiting = false; active_scan_unscoped = false;
++      if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
++      promote_queued_scan_locked();
+       lx_shared_spin_unlock(&boundary_lock); if (nw_events.scan_done) nw_events.scan_done(); return;
+     }
+     if (result) {
+@@ -209,8 +312,10 @@
+ }
+ int nw_mainline_init(void) {
+   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
+-  memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack_pending = false;
+-  memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;
++  memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
++  memset(known_freqs, 0, sizeof(known_freqs)); known_freq_count = 0; g_passive_11d_cc[0] = g_passive_11d_cc[1] = 0;
++  bss_count = rx_drops = 0; scan_ack_pending = false;
++  memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; active_scan_unscoped = false; scan_deadline = 0;
+   join_waiting = false; join_deadline = 0; wake_count = 0; lead_before = clock_lead(lx_now_ms());
+   INIT_WORK(&transmit_work, transmit_run);
+   /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
+@@ -225,12 +330,27 @@
+   for (size_t i = 0; i < count; i++) if (mhz[i] < 2400 || mhz[i] > 7125) return -EINVAL;
+   lx_shared_spin_lock(&boundary_lock);
+   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
+-  if (scan_waiting) { lx_shared_spin_unlock(&boundary_lock); return 0; } /* Coalesce duplicate UI scan requests. */
++  if (scan_waiting) {
++    /* Never drop a targeted UI/auto-join scan behind an unassociated all-band scan. */
++    if (count && status.state < NW_STA_AUTH) {
++      if (ui.operation == NW_CONTROL_SCAN_REQUEST && !ui.scan_frequency_count) {
++        ui.ssid_length = length; memset(ui.ssid, 0, sizeof(ui.ssid)); if (length) memcpy(ui.ssid, ssid, length);
++        ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
++        active_scan_unscoped = false; scan_deadline = lx_now_ms() + 15000;
++      } else if (active_scan_unscoped) {
++        memzero_explicit(&queued_scan, sizeof(queued_scan)); queued_scan.operation = NW_CONTROL_SCAN_REQUEST;
++        queued_scan.ssid_length = length; if (length) memcpy(queued_scan.ssid, ssid, length);
++        queued_scan.scan_frequency_count = count; for (size_t i = 0; i < count; i++) queued_scan.scan_frequencies[i] = mhz[i];
++      }
++    }
++    lx_shared_spin_unlock(&boundary_lock); return 0;
++  }
+   if (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST) {
+     memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_SCAN_REQUEST;
+     ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);
+     ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
+-    scan_waiting = true; scan_deadline = lx_now_ms() + 12000;
++    memzero_explicit(&queued_scan, sizeof(queued_scan));
++    scan_waiting = true; active_scan_unscoped = !count; scan_deadline = lx_now_ms() + 15000;
+   } else scan_ack_pending = true;
+   lx_shared_spin_unlock(&boundary_lock); return 0;
+ }
+@@ -240,6 +360,7 @@
+   lx_shared_spin_lock(&boundary_lock);
+   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
+   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
++  active_scan_unscoped = false; memzero_explicit(&queued_scan, sizeof(queued_scan));
+   memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
+   memcpy(ui.ssid, ssid, length); ui.ssid_length = length;
+   if (address) { ui.has_bssid = 1; memcpy(ui.bssid, address, ETH_ALEN); }
+@@ -252,6 +373,9 @@
+         (address && !ether_addr_equal(address, bss->bssid)) || bss->signal_dbm <= best_signal) continue;
+     best_signal = bss->signal_dbm; ui.frequency = bss->freq_mhz;
+   }
++  if (!ui.frequency) {
++    ui.frequency = known_freq_lookup_locked(ssid, length, address, lx_boottime_ns() / 1000000ULL);
++  }
+   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
+   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
+   join_waiting = true; join_deadline = lx_now_ms() + 30000;
+@@ -382,9 +506,10 @@
+   struct ui_request pending;
+   lx_shared_spin_lock(&boundary_lock);
+   if (scan_waiting && lx_now_ms() >= scan_deadline) {
+-    scan_waiting = false; scan_ack_pending = true;
++    scan_waiting = false; active_scan_unscoped = false; scan_ack_pending = true;
+     if (ui.operation == NW_CONTROL_SCAN_REQUEST) memzero_explicit(&ui, sizeof(ui));
+     if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
++    promote_queued_scan_locked();
+   }
+   bool scan_ack = scan_ack_pending; scan_ack_pending = false;
+   pending = ui; bool power_changing = radio.pending; lx_shared_spin_unlock(&boundary_lock);
+@@ -434,7 +559,7 @@
+   if (nw_mainline_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
+ }
+ void nw_mainline_shutdown(void) {
+-  lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; memzero_explicit(&ui, sizeof(ui)); clear_connection(NW_STA_OFF); epoch++;
++  lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; active_scan_unscoped = false; memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan)); clear_connection(NW_STA_OFF); epoch++;
+   lx_shared_spin_unlock(&boundary_lock);
+   cancel_work_sync(&transmit_work);
+   while (nw_mainline_pending()) transmit();

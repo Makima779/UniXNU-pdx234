@@ -1,0 +1,292 @@
+--- a/build-clean-stage3-kernel.py
++++ b/build-clean-stage3-kernel.py
+@@ -5763,6 +5763,9 @@
+             ['-Wno-shadow-header', '-mgeneral-regs-only', '-fstack-usage']),
+             Path(clock_rec['directory']), out / 'logs/compile-PdxMonotonicSysctl.log')
+     new_files.append(str(clock_obj))
++    from sysfix import pdx_hotload  # PDX_DEV_HOTLOAD, default 0: does nothing
++    pdx_hotload.link(new_files, out, XNU_OBJ, load_obj_record, build_cmd_from_record, run_cmd,
++                     load_module('p69_codesign_hot', PDX_PUBLIC / 'ci/platform069/codesign.py').inspect)
+     missing_rep = [k for k in obj_replacements if k not in orig_files]
+     if missing_rep:
+         raise RuntimeError(f'Missing in link.filelist: {missing_rep}')
+--- a/stage3_usb_builder.py
++++ b/stage3_usb_builder.py
+@@ -4088,6 +4088,8 @@
+     run_cmd(build_cmd_from_record(cpp_rec, probe_cpp, probe_obj, inc, {}, warn), cwd_cpp, log_dir / 'compile-PdxUsbProbe.log')
+ 
+     daemon_probe_c = generate_pdx_usb_daemon_probe_c(out_dir / 'PdxUsbDaemonProbe.c')
++    from sysfix import pdx_hotload
++    pdx_hotload.add_usb_command(daemon_probe_c)
+     daemon_probe_obj = out_dir / 'PdxUsbDaemonProbe.o'
+     run_cmd(build_cmd_from_record(c_rec, daemon_probe_c, daemon_probe_obj, inc, {}, [*warn, '-mgeneral-regs-only', '-fstack-usage']), cwd_c, log_dir / 'compile-PdxUsbDaemonProbe.log')
+ 
+--- /dev/null
++++ b/sysfix/PdxHotCdh.c
+@@ -0,0 +1,122 @@
++/* PDX_DEV_HOTLOAD=1 only: 16 temporary code hashes for hot-pushed files. Kernel memory only, empty after every start.
++ * Nothing is written to disk or RPMB. Without the switch this file is neither compiled nor linked.
++ *
++ * query_trust_cache() asks here after a miss. For a listed hash it repeats the same query with the hash of the embedded
++ * pdx-hotd, which the signed trust cache of this very kernel contains. The caller so gets a real token from the real cache,
++ * with the query type it asked for; if that second query fails, the answer stays "not found". */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <sys/kauth.h>
++#include <kern/locks.h>
++#include <string.h>
++#include "PdxHotCdhCore.h"
++
++int pdx_hot_lookup(const uint8_t *cdhash, uint8_t *anchor);
++int pdx_hot_ctl(const char *args, char *out, unsigned cap);
++
++static LCK_GRP_DECLARE(pdx_hot_grp, "pdx_hotload");
++static LCK_SPIN_DECLARE(pdx_hot_lock, &pdx_hot_grp);
++static PdxHotTable pdx_hot_table;
++static const uint8_t pdx_hot_anchor[20] = { PDX_HOT_ANCHOR };
++
++int
++pdx_hot_lookup(const uint8_t *cdhash, uint8_t *anchor)
++{
++	lck_spin_lock(&pdx_hot_lock);
++	int hit = pdx_hot_find(&pdx_hot_table, cdhash) >= 0;
++	lck_spin_unlock(&pdx_hot_lock);
++	for (unsigned i = 0; hit && i < sizeof(pdx_hot_anchor); i++) {
++		anchor[i] = pdx_hot_anchor[i];
++	}
++	return hit;
++}
++
++static int
++pdx_hot_change(const char *text, unsigned length)
++{
++	lck_spin_lock(&pdx_hot_lock);
++	int error = pdx_hot_command(&pdx_hot_table, text, length);
++	lck_spin_unlock(&pdx_hot_lock);
++	return error;
++}
++
++static unsigned
++pdx_hot_list(char *out)
++{
++	PdxHotTable copy;
++	lck_spin_lock(&pdx_hot_lock);
++	copy = pdx_hot_table;
++	lck_spin_unlock(&pdx_hot_lock);
++	return pdx_hot_format(&copy, out);
++}
++
++static int
++pdx_hot_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char text[PDX_HOTCDH_TEXT];
++	char cmd[48];
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	unsigned n = pdx_hot_list(text);
++	int error = SYSCTL_OUT(req, text, n + 1);
++	if (error || !req->newptr) {
++		return error;
++	}
++	if (!req->newlen || req->newlen >= sizeof(cmd)) {
++		return EINVAL;
++	}
++	n = (unsigned)req->newlen;
++	error = SYSCTL_IN(req, cmd, n);
++	if (error) {
++		return error;
++	}
++	while (n && (cmd[n - 1] == 0 || cmd[n - 1] == '\n')) {
++		n--;
++	}
++	return pdx_hot_change(cmd, n);
++}
++
++SYSCTL_PROC(_debug, OID_AUTO, pdx_hotload,
++    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, NULL, 0,
++    pdx_hot_sysctl, "A", "Development code hashes: add:<40 hex>, del:<40 hex>, clear");
++
++/* Port 27027: HOTCDH LIST | ADD <40 hex> | DEL <40 hex> | CLEAR. Returns the length of the answer. */
++int
++pdx_hot_ctl(const char *args, char *out, unsigned cap)
++{
++	char cmd[45];
++	unsigned n = 0;
++	int error = 0;
++	while (*args == ' ') {
++		args++;
++	}
++	size_t length = strlen(args);
++	while (length && (args[length - 1] == '\r' || args[length - 1] == '\n' || args[length - 1] == ' ')) {
++		length--;
++	}
++	if (cap < PDX_HOTCDH_TEXT + 16) {
++		return 0;
++	}
++	if (length == 5 && !strncmp(args, "CLEAR", 5)) {
++		error = pdx_hot_change("clear", 5);
++	} else if (length == 44 && (!strncmp(args, "ADD ", 4) || !strncmp(args, "DEL ", 4))) {
++		for (n = 0; n < 3; n++) {
++			cmd[n] = (char)(args[n] | 32);
++		}
++		cmd[3] = ':';
++		for (n = 4; n < 44; n++) {
++			cmd[n] = args[n];
++		}
++		error = pdx_hot_change(cmd, 44);
++	} else if (length != 4 || strncmp(args, "LIST", 4)) {
++		error = EINVAL;
++	}
++	if (error) {
++		return snprintf(out, cap, "ERR HOTCDH errno=%d\n", error);
++	}
++	out[0] = 'O'; out[1] = 'K'; out[2] = ' ';
++	return (int)(3 + pdx_hot_list(out + 3));
++}
+--- /dev/null
++++ b/sysfix/PdxHotCdhCore.h
+@@ -0,0 +1,75 @@
++#ifndef PDX_HOTCDH_CORE_H
++#define PDX_HOTCDH_CORE_H
++/* Development code hash table: 16 slots, memory only, empty after every start. No locking, no allocation, integer registers only.
++ * The kernel wraps it in a lock; the Linux tests use the same file. Hashes are 40 lower-case hex digits.
++ * Commands: add:<hash>  del:<hash>  clear. Results are errno values. */
++#include <stdint.h>
++#ifdef KERNEL
++#include <sys/errno.h>
++#else
++#include <errno.h>
++#endif
++#define PDX_HOTCDH_SLOTS 16u
++#define PDX_HOTCDH_TEXT (32u+PDX_HOTCDH_SLOTS*41u)
++typedef struct { unsigned used; uint8_t hash[PDX_HOTCDH_SLOTS][20]; } PdxHotTable;
++
++static inline int pdx_hot_find(const PdxHotTable *t,const uint8_t *h) {
++    for(unsigned i=0;i<t->used && i<PDX_HOTCDH_SLOTS;i++) {
++        unsigned diff=0;
++        for(unsigned j=0;j<20;j++) diff|=(unsigned)(t->hash[i][j]^h[j]);
++        if(!diff) return (int)i;
++    }
++    return -1;
++}
++static inline int pdx_hot_hex(const char *p,uint8_t *h) {
++    unsigned any=0;
++    for(unsigned i=0;i<40;i++) {
++        unsigned c=(unsigned char)p[i],d=c>='0' && c<='9' ? c-'0' : c>='a' && c<='f' ? c-'a'+10 : 16;
++        if(d>15) return 0;
++        h[i/2]=(uint8_t)(i&1 ? h[i/2]|d : d<<4);
++        any|=d;
++    }
++    return any!=0; /* the all-zero hash is never accepted */
++}
++static inline int pdx_hot_command(PdxHotTable *t,const char *p,unsigned n) {
++    uint8_t h[20];
++    if(n==5 && p[0]=='c' && p[1]=='l' && p[2]=='e' && p[3]=='a' && p[4]=='r') {
++        for(unsigned i=0;i<PDX_HOTCDH_SLOTS;i++) for(unsigned j=0;j<20;j++) t->hash[i][j]=0;
++        t->used=0;
++        return 0;
++    }
++    int add=n==44 && p[0]=='a' && p[1]=='d' && p[2]=='d' && p[3]==':';
++    int del=n==44 && p[0]=='d' && p[1]=='e' && p[2]=='l' && p[3]==':';
++    if((!add && !del) || !pdx_hot_hex(p+4,h)) return EINVAL;
++    int at=pdx_hot_find(t,h);
++    if(add) {
++        if(at>=0) return 0;
++        if(t->used>=PDX_HOTCDH_SLOTS) return ENOSPC;
++        for(unsigned j=0;j<20;j++) t->hash[t->used][j]=h[j];
++        t->used++;
++        return 0;
++    }
++    if(at<0) return ENOENT;
++    t->used--;
++    for(unsigned j=0;j<20;j++) { t->hash[at][j]=t->hash[t->used][j]; t->hash[t->used][j]=0; }
++    return 0;
++}
++/* "slots=16 used=N\n", then one hash per line. out holds PDX_HOTCDH_TEXT bytes. Returns the length without the final zero. */
++static inline unsigned pdx_hot_format(const PdxHotTable *t,char *out) {
++    const char *head="slots=16 used=";
++    unsigned k=0;
++    while(head[k]) { out[k]=head[k]; k++; }
++    if(t->used>=10) { out[k++]='1'; out[k++]=(char)('0'+(t->used-10)); }
++    else out[k++]=(char)('0'+t->used);
++    out[k++]='\n';
++    for(unsigned i=0;i<t->used;i++) {
++        for(unsigned j=0;j<20;j++) {
++            out[k++]="0123456789abcdef"[t->hash[i][j]>>4];
++            out[k++]="0123456789abcdef"[t->hash[i][j]&15];
++        }
++        out[k++]='\n';
++    }
++    out[k]=0;
++    return k;
++}
++#endif
+--- /dev/null
++++ b/sysfix/pdx_hotload.py
+@@ -0,0 +1,63 @@
++"""Build steps of PDX_DEV_HOTLOAD (default 0). With 0 nothing here changes a command line, a source or the link list."""
++import os
++from pathlib import Path
++
++def enabled() -> bool:
++    mode = os.environ.get('PDX_DEV_HOTLOAD', '0')
++    if mode not in ('0', '1'):
++        raise ValueError('PDX_DEV_HOTLOAD must be 0 or 1')
++    return mode == '1'
++
++def _once(text: str, old: str, new: str, label: str) -> str:
++    if text.count(old) != 1:
++        raise RuntimeError(f'{label}: expected one match, found {text.count(old)}')
++    return text.replace(old, new)
++
++def add_usb_command(path: Path) -> None:
++    """HOTCDH in the generated port 27027 server."""
++    if not enabled():
++        return
++    text = path.read_text()
++    text = _once(text, '#include <string.h>\n', '#include <string.h>\nextern int pdx_hot_ctl(const char *args, char *out, unsigned cap);\n', 'HOTCDH declaration')
++    path.write_text(_once(text, '    if (!strcmp(cmd, "BENCH_SWIPE")) {', '''    if (!strncmp(cmd, "HOTCDH", 6) && (!cmd[6] || cmd[6] == ' ')) {   /* PDX_DEV_HOTLOAD */
++        static char hot_buf[768];
++        int hot_n = pdx_hot_ctl(cmd + 6, hot_buf, sizeof(hot_buf));
++        pdx_sock_send_all(cli, hot_buf, (size_t)hot_n);
++        sock_close(cli);
++        return;
++    }
++
++    if (!strcmp(cmd, "BENCH_SWIPE")) {''', 'HOTCDH command'))
++
++def link(new_files: list, out: Path, xnu_obj: Path, load_record, build_cmd, run_cmd, inspect) -> None:
++    """Replaces kern_trustcache.o by one that asks the table after a miss, and adds the table."""
++    if not enabled():
++        return
++    here = Path(__file__).resolve().parent
++    anchor = bytes.fromhex(inspect(here.parent / 'pdxvpu/bin/pdx-hotd')['cdhash'])
++    record = load_record(xnu_obj / 'bsd/DEVELOPMENT/kern_trustcache.o.json')
++    source = Path(record['file'])
++    if not source.is_absolute():
++        source = Path(record['directory']) / source
++    text = source.read_text()
++    text = _once(text, '\nkern_return_t\nquery_trust_cache(\n', '\nextern int pdx_hot_lookup(const uint8_t *cdhash, uint8_t *anchor);\n\nkern_return_t\nquery_trust_cache(\n', 'trust cache declaration')
++    text = _once(text, '\tret = xnu_query_trust_cache(query_type, cdhash, query_token);\n', '''\tret = xnu_query_trust_cache(query_type, cdhash, query_token);
++\tif (ret == KERN_NOT_FOUND) {
++\t\tuint8_t anchor[kTCEntryHashSize];
++\t\tif (pdx_hot_lookup(cdhash, anchor)) {
++\t\t\tret = xnu_query_trust_cache(query_type, anchor, query_token);
++\t\t}
++\t}
++''', 'trust cache query')
++    changed = out / 'src/kern_trustcache.c'
++    changed.write_text(text)
++    flags = ['-Wno-shadow-header', '-mgeneral-regs-only', '-fstack-usage']
++    for src, name, more in ((changed, 'kern_trustcache', []),
++                            (here / 'PdxHotCdh.c', 'PdxHotCdh', ['-DPDX_HOT_ANCHOR=' + ','.join(f'0x{b:02x}' for b in anchor)])):
++        run_cmd(build_cmd(record, src, out / f'obj/{name}.o', [], {}, flags + more), Path(record['directory']), out / f'logs/compile-{name}.log')
++    old = [i for i, p in enumerate(new_files) if Path(p).name == 'kern_trustcache.o']
++    if len(old) != 1:
++        raise RuntimeError(f'kern_trustcache.o: expected one, found {len(old)}')
++    new_files[old[0]] = str(out / 'obj/kern_trustcache.o')
++    new_files.append(str(out / 'obj/PdxHotCdh.o'))
++    print(f'PDX_DEV_HOTLOAD=1: 16 slots, anchor {anchor.hex()}', flush=True)

@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Release hygiene scan (strict 0 violations)
+        run: python3 tools/check_release_hygiene.py
+      - name: Python syntax check
+        run: python3 -m compileall -q build tools tests drivers/ath12k-wifi/tools
+      - name: Battery guard unit test
+        run: PYTHONPATH=tools python3 tests/pdx234-16k/test_battery_guard.py
+
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc g++ python3
+      - name: Run offline host unit tests (-O2 + ASan/UBSan)
+        run: |
+          g++ -std=c++17 -O2 -I drivers/pdxpower -I userspace/UniXNUFP tests/fingerprint-f2/test_fp_f2.cpp -o /tmp/fpf2-o2 && /tmp/fpf2-o2
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I drivers/pdxpower -I userspace/UniXNUFP tests/fingerprint-f2/test_fp_f2.cpp -o /tmp/fpf2-asan && /tmp/fpf2-asan
+          gcc -std=c11 -O2 -I drivers/wifi tests/wifi-r80/test_r80_unit.c -o /tmp/r80-o2 && /tmp/r80-o2
+          gcc -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I drivers/wifi tests/wifi-r80/test_r80_unit.c -o /tmp/r80-asan && /tmp/r80-asan
+          g++ -std=c++17 -O2 -I drivers/wifi tests/wifi-r81/test_r81_unit.cpp -o /tmp/r81-o2 && /tmp/r81-o2
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I drivers/wifi tests/wifi-r81/test_r81_unit.cpp -o /tmp/r81-asan && /tmp/r81-asan
+      - name: Verify bundled patch files are non-empty
+        run: |
+          for p in patches/xnu/*.patch patches/darwinboot/*.patch patches/native-metal/*.patch patches/ath12k/*.patch; do
+            test -s "$p"
+          done

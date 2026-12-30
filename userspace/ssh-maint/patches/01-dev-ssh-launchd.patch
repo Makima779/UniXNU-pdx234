@@ -1,0 +1,30 @@
+--- a/build-clean-stage3-kernel.py
++++ b/build-clean-stage3-kernel.py
+@@ -5900,4 +5900,15 @@
+         'EnablePressuredExit': False, 'POSIXSpawnType': 'Interactive',
+     }
++    if os.environ.get('PDX_DEV_SSH', '0') == '1':
++        ssh_base = '/private/var/ngpu/ssh'
++        # The listener enforces bootargs, off switch and key permissions before binding.
++        xpc_dict['LaunchDaemons']['/System/Library/LaunchDaemons/org.unixnu.pdx-sshd.plist'] = {
++            'Label': 'org.unixnu.pdx-sshd',
++            'ProgramArguments': [ssh_base + '/bin/dropbear'],
++            'UserName': 'root', 'RunAtLoad': True, 'KeepAlive': False,
++            'Umask': 0o077, 'ThrottleInterval': 10,
++            'WatchPaths': [ssh_base + '/authorized_keys', ssh_base + '/wifi_enable'],
++            'EnablePressuredExit': False,
++        }
+     # NM-DAILY-G: pdx-run and iris_enc_test no longer run as daemons; pdx-hotd starts them on request (RUN)
+     # Stage UniXNUBacklight.dylib + LC_LOAD_DYLIB relinked backboardd (preserving exact entitlements)
+@@ -6120,4 +6131,11 @@
+     sup_cdhash = bytes.fromhex(codesign_mod.inspect(sup_bin_p)['cdhash'])
+     own_cdhashes = sorted({xpc_cdhash, bl_cdhash, bb_cdhash, sup_cdhash, ub_cdhash, lay_cdhash, fp_cdhash, bkdm1_cdhash} | cam_cdhashes | vpu_cdhashes)
++    if os.environ.get('PDX_DEV_SSH', '0') == '1':
++        ssh_dir = Path(os.environ['PDX_DEV_SSH_DIR'])
++        ssh_hashes = {bytes.fromhex(codesign_mod.inspect(ssh_dir / n)['cdhash'])
++                      for n in ('dropbearmulti', 'pdx-shbox', 'sftp-server')}
++        if len(ssh_hashes) != 3:
++            raise ValueError('three distinct SSH signatures required')
++        own_cdhashes = sorted(set(own_cdhashes) | ssh_hashes)
+     xpc_uuid = uuid.uuid5(uuid.NAMESPACE_URL, 'org.blu-sharky.stage3-xpc:' + ''.join(h.hex() for h in own_cdhashes))
+     xpc_mod = struct.pack('<I16sI', 2, xpc_uuid.bytes, len(own_cdhashes)) + b''.join(h + bytes([2, 0, 0, 0]) for h in own_cdhashes)

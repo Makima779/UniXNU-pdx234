@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Xperia 1 V · 屏幕控制台</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="codec.js"></script><script defer src="app.js"></script>
+</head>
+<body>
+<header>
+  <i id="dot"></i><b>Xperia 1 V (PDX234)</b><span id="info">正在连接…</span>
+  <nav><label>反控<input id="control" type="checkbox" checked></label><em></em>
+    <button id="shot" data-icon="camera" title="保存 PNG"></button>
+    <button id="rotate" data-icon="rotate" title="旋转 90°"></button>
+    <button id="full" data-icon="full" title="全屏"></button>
+    <button id="light" data-icon="sun" title="亮度"></button>
+    <button id="fold" data-icon="side" title="切换侧栏"></button>
+    <div id="popup" hidden><label>亮度<input type="range" id="bl" min="1" max="2047" value="1"><output id="level">1</output></label></div>
+  </nav>
+</header>
+<main>
+ <section>
+  <div id="viewport"><div id="phone"><canvas width="548" height="1280"></canvas><div id="spots"></div></div></div>
+  <div id="notice" role="status"></div>
+  <footer>
+    <button data-key="back" data-icon="back" title="返回"></button>
+    <button data-key="home" data-icon="home" title="Home"></button>
+    <button data-key="up" data-icon="up" title="上滑回桌面"></button><em></em>
+    <button data-key="vol-" data-icon="minus" title="音量 −"></button>
+    <button data-key="vol+" data-icon="plus" title="音量 +"></button><em></em>
+    <button data-key="power" data-icon="power" title="电源 / 锁屏唤醒"></button>
+  </footer>
+ </section>
+ <aside>
+  <article>
+   <h2 data-icon="display">画面</h2>
+   <label>分辨率<select id="scale">
+    <option value="2">548 × 1280 (1/2)</option><option value="3">365 × 853 (1/3)</option>
+    <option value="4">274 × 640 (1/4)</option><option value="1">1096 × 2560 (原图)</option>
+   </select></label>
+   <label>帧率上限<output id="fpsText">60 fps</output></label>
+   <input id="fps" type="range" min="5" max="60" value="60" aria-label="帧率上限">
+   <label>增量压缩<input id="delta" type="checkbox" checked></label>
+   <label>显示比例<select id="fit"><option>适应窗口</option><option>1:1</option><option>填充</option></select></label>
+  </article>
+  <article>
+   <h2 data-icon="mouse">操控</h2>
+   <label>触点光斑<input id="touch" type="checkbox" checked></label>
+   <label>平滑滚轮<input id="smooth" type="checkbox" checked></label>
+   <button data-key="control" data-icon="down">下拉控制中心</button>
+   <button data-key="release" data-icon="release">释放触控与按键</button>
+  </article>
+  <article>
+   <h2 data-icon="link">连接</h2>
+   <dl>
+    <dt>通道</dt><dd id="mode">—</dd>
+    <dt>速率</dt><dd id="rate">—</dd>
+    <dt>采样</dt><dd id="sample">—</dd>
+    <dt>压缩</dt><dd id="ratio">—</dd>
+   </dl>
+   <div class="pair"><button id="pause" data-icon="pause">暂停画面</button><button id="original" data-icon="save">导出原图</button></div>
+  </article>
+  <article id="hotd" hidden>
+   <h2 data-icon="display">设备（27028）</h2>
+   <dl>
+    <dt>处理器 · 负载</dt><dd id="t-cpu">—</dd>
+    <dt>可用内存</dt><dd id="t-mem">—</dd>
+    <dt>数据盘余量</dt><dd id="t-disk">—</dd>
+    <dt>崩溃 24 时 / 全部</dt><dd id="t-crash">—</dd>
+    <dt>热推槽位</dt><dd id="t-hot">—</dd>
+   </dl>
+   <div class="pair"><button id="crashes" data-icon="down">最近崩溃</button><button id="respring" data-icon="rotate">重启界面</button></div>
+   <pre id="report" hidden></pre>
+  </article>
+ </aside>
+</main>
+</body></html>

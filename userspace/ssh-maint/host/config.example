@@ -1,0 +1,11 @@
+Host pdx234
+    HostName 127.0.0.1
+    Port 2222
+    User root
+    IdentityFile ~/.ssh/pdx234_ed25519
+    IdentitiesOnly yes
+    PreferredAuthentications publickey
+    StrictHostKeyChecking accept-new
+    HostKeyAlias pdx234
+    ServerAliveInterval 20
+    ServerAliveCountMax 3

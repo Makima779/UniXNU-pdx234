@@ -1,0 +1,16 @@
+# Copy to local.toml (ignored by Git) to point at local source checkouts.
+# Environment variables take precedence in build/ and tools/ scripts.
+
+[local]
+unixnu = "../UniXNU"
+sm8550_common = "../UniXNU-sm8550-common"
+native_metal = "../NativeMetal"
+ath12k_wifi = "../Ath12kWifi"
+inputs = "./inputs"
+baselines = "./baselines"
+out = "./out"
+
+[[source]]
+kind = "soc"
+name = "sm8550"
+local = "../UniXNU-sm8550-common"

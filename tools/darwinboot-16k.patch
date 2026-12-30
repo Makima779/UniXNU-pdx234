@@ -1,0 +1,26 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -18,7 +18,7 @@
+ #include "WindowSize.h"
+
+ #define WINDOW_SIZE  SIZE_256MB
+-#define BLOCK_SIZE   SIZE_2MB
++#define BLOCK_SIZE   SIZE_32MB
+ #define MAX_SEGMENTS 64
+
+ typedef struct {
+@@ -732,10 +732,10 @@
+   Status = AllocateWindow (&Kernel, WindowSize, &Address);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   ArgsAddress = ALIGN_VALUE (Address + Kernel.End - Kernel.Base, SIZE_16KB);
+-  TreeAddress = ArgsAddress + EFI_PAGE_SIZE;
+-  RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
+-  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
+-  TrustCacheAddress = RamdiskAddress + RamdiskBytes;
++  TreeAddress = ArgsAddress + SIZE_16KB;
++  RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, SIZE_16KB);
++  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, SIZE_16KB);
++  TrustCacheAddress = ALIGN_VALUE (RamdiskAddress + RamdiskBytes, SIZE_16KB);
+   AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
+   PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
+   Used = ALIGN_VALUE (PolicyAddress + PolicySize, SIZE_16KB) - Address;

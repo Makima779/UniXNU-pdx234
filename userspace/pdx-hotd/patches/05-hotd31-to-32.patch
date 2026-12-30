@@ -1,0 +1,621 @@
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/device/helper.h hotd32/device/helper.h
+--- hotd31/device/helper.h	2026-12-27 08:06:24.577432800 +0800
++++ hotd32/device/helper.h	2026-12-27 12:42:24.261768800 +0800
+@@ -35,7 +35,14 @@
+     return p==MAP_FAILED ? NULL : p;
+ }
+ 
+-typedef struct { void *surface; const void *name; unsigned w,h; const uint32_t *base; size_t stride; uint32_t *scaled; } Grab;
++// The render server answers as soon as its GPU work is queued, and nothing on this system tells when it is done: IOSurfaceLock does
++// not wait, and the use count, in-use flag and seed of the surface stay the same (measured, work/fence). The picture itself shows it:
++// SPOTS pixels get a transparent marker first, the display always draws opaque ones over them. The picture is taken once every
++// marker is gone and no spot has changed for a while. The second part covers a picture drawn in several passes.
++enum { SPOT_X=137, SPOT_Y=160, SPOTS=SPOT_X*SPOT_Y, SETTLE_CAP_US=250000 };
++typedef struct { uint32_t at[SPOTS],last[SPOTS]; uint8_t skip[SPOTS]; } Spots;
++typedef struct { void *surface; const void *name; unsigned w,h; const uint32_t *base; size_t stride; uint32_t *scaled;
++    Spots *spots; uint32_t mark; unsigned calm,share,settle_us; int settled; } Grab; // calm: quiet time needed, at least 1/share of the drawing time
+ static void *surface_make(unsigned w,unsigned h) {
+     int v[]={(int)w,(int)h,4,(int)((w*4+63)&~63u),0x42475241}; // 'BGRA', linear
+     const void *k[]={*(void **)D(kIOSurfaceWidth),*(void **)D(kIOSurfaceHeight),*(void **)D(kIOSurfaceBytesPerElement),
+@@ -54,17 +61,69 @@
+     g->name=L(CFStringCreateWithCString)(NULL,"LCD",0x08000100);
+     g->surface=g->name ? surface_make(w,h) : NULL;
+     if(g->surface && (w!=SHOW_W || h!=SHOW_H)) g->scaled=pages((size_t)SHOW_W*SHOW_H*4);
+-    if(!g->surface || ((w!=SHOW_W || h!=SHOW_H) && !g->scaled)) { helper_error("surface-create-failed"); return 0; }
++    g->spots=pages(sizeof *g->spots);
++    if(!g->surface || !g->spots || ((w!=SHOW_W || h!=SHOW_H) && !g->scaled)) { helper_error("surface-create-failed"); return 0; }
+     return 1;
+ }
+-// Renders the display into the surface and leaves it locked for reading.
+-static int grab(Grab *g,const uint32_t **src,unsigned *stride) {
+-    if(!L(CARenderServerRenderDisplay)(0,g->name,g->surface,0,0) &&
+-       !L(CARenderServerCaptureDisplay)(0,g->name,g->surface,0,0)) { helper_error("render-refused"); return 0; }
+-    if(L(IOSurfaceLock)(g->surface,1,NULL)) { helper_error("surface-lock-failed"); return 0; }
++static int surface_lock(Grab *g,uint32_t readonly) {
++    if(L(IOSurfaceLock)(g->surface,readonly,NULL)) { helper_error("surface-lock-failed"); return 0; }
+     g->base=L(IOSurfaceGetBaseAddress)(g->surface);
++    if(!g->base) { helper_error("surface-layout"); return 0; }
++    return 1;
++}
++// Before a picture: a new marker everywhere. After one that never covered some spots (old!=0): those become black and are left out.
++static int spots_write(Grab *g,uint32_t old) {
++    Spots *s=g->spots;
++    if(!surface_lock(g,0)) return 0;
++    uint32_t *p=(uint32_t *)(uintptr_t)g->base;
++    if(!old) g->mark=0x00a5c300u|((g->mark+1)&255);
++    for(unsigned i=0;i<SPOTS;i++) {
++        if(s->skip[i]) continue;
++        if(!old) p[s->at[i]]=g->mark;
++        else if(p[s->at[i]]==old) { p[s->at[i]]=0xff000000u; s->skip[i]=1; }
++    }
++    L(IOSurfaceUnlock)(g->surface,0,NULL);
++    return 1;
++}
++// 1 the picture is complete and locked for reading, 0 it is not after SETTLE_CAP_US (unlocked), -1 error.
++static int settle(Grab *g) {
++    Spots *s=g->spots; unsigned open=0; int seen=0;
++    uint64_t t0=mono_us(),same=t0,quiet=0;
++    for(;;) {
++        if(!surface_lock(g,1)) return -1;
++        const volatile uint32_t *p=g->base; // the GPU writes behind the compiler's back
++        while(open<SPOTS && (s->skip[open] || p[s->at[open]]!=g->mark)) open++;
++        int changed=!seen;
++        if(open==SPOTS) {
++            for(unsigned i=0;i<SPOTS;i++) { uint32_t v=p[s->at[i]]; if(v!=s->last[i]) { s->last[i]=v; changed=1; } }
++            seen=1;
++        }
++        uint64_t t=mono_us();
++        g->settle_us=(unsigned)(t-t0);
++        if(seen && changed) { same=t; quiet=(t-t0)/g->share; if(quiet<g->calm) quiet=g->calm; }
++        if(seen && !changed && t-same>=quiet) return 1;
++        L(IOSurfaceUnlock)(g->surface,1,NULL);
++        if(t-t0>=SETTLE_CAP_US) return 0;
++        usleep(400);
++    }
++}
++// Renders the display into the surface, waits until it is drawn and leaves it locked for reading.
++static int grab(Grab *g,const uint32_t **src,unsigned *stride) {
+     size_t row=L(IOSurfaceGetBytesPerRow)(g->surface);
+-    if(!g->base || row<g->w*4 || row%4 || row/4>4096) { helper_error("surface-layout row=%zu",row); return 0; }
++    if(row<g->w*4 || row%4 || row/4>4096) { helper_error("surface-layout row=%zu",row); return 0; }
++    if(!g->mark) for(unsigned y=0;y<SPOT_Y;y++) for(unsigned x=0;x<SPOT_X;x++) // rows are shifted against each other
++        g->spots->at[y*SPOT_X+x]=(uint32_t)((y*2+1)*g->h/(SPOT_Y*2)*(row/4)+(x*8+y*3%8)*g->w/(SPOT_X*8));
++    for(int again=0;;again=1) {
++        if(!spots_write(g,0)) return 0;
++        if(!L(CARenderServerRenderDisplay)(0,g->name,g->surface,0,0) &&
++           !L(CARenderServerCaptureDisplay)(0,g->name,g->surface,0,0)) { helper_error("render-refused"); return 0; }
++        g->settled=settle(g);
++        if(g->settled<0) return 0;
++        if(g->settled) break;
++        if(!again) continue; // the GPU may have been held up once
++        if(!spots_write(g,g->mark) || !surface_lock(g,1)) return 0;
++        break;
++    }
+     *src=g->base; *stride=(unsigned)(row/4);
+     if(g->scaled) { // a display larger than the 1096x2560 wire size, nearest pixel
+         for(unsigned y=0;y<SHOW_H;y++) {
+@@ -100,12 +159,13 @@
+     putf(&o,"{\"w\":%u,\"h\":%u,\"step\":%u,\"fmt\":\"%s\"",SHOW_W/step,SHOW_H/step,step,fmt);
+     if(fps) putf(&o,",\"fps\":%u",fps);
+     putf(&o,",\"source\":[%u,%u],\"blank\":%s",g->w,g->h,is_blank ? "true" : "false");
++    putf(&o,",\"settled\":%s,\"settle_us\":%u",g->settled ? "true" : "false",g->settle_us);
+     if(probe) framebuffer_probe(&o);
+     putf(&o,"}");
+     return !o.bad && record('H',o.p,o.n);
+ }
+ static int helper_shot(unsigned step,const char *fmt,unsigned w,unsigned h,int probe) {
+-    Grab g={0}; const uint32_t *src; unsigned stride,dw=SHOW_W/step,dh=SHOW_H/step;
++    Grab g={.calm=6000,.share=2}; const uint32_t *src; unsigned stride,dw=SHOW_W/step,dh=SHOW_H/step;
+     uint64_t t0=mono_us();
+     if(!grab_open(&g,w,h) || !grab(&g,&src,&stride)) return 1;
+     unsigned us=(unsigned)(mono_us()-t0);
+@@ -129,7 +189,7 @@
+     return !record('F',z,n);
+ }
+ static int helper_stream(unsigned step,unsigned fps,unsigned w,unsigned h) {
+-    Grab g={0}; unsigned dw=SHOW_W/step,dh=SHOW_H/step,cap=gsc_bound(dw,dh);
++    Grab g={.calm=2500,.share=5}; unsigned dw=SHOW_W/step,dh=SHOW_H/step,cap=gsc_bound(dw,dh);
+     GscWork *work=pages(sizeof *work);
+     uint32_t *prev=pages((size_t)dw*dh*4); uint8_t *out=pages(cap);
+     if(!work || !prev || !out) return helper_error("no-memory");
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/device/hotload.h hotd32/device/hotload.h
+--- hotd31/device/hotload.h	2026-12-27 08:06:24.580430300 +0800
++++ hotd32/device/hotload.h	2026-12-27 12:42:24.261768800 +0800
+@@ -9,7 +9,8 @@
+     return 0;
+ }
+ static int hotload_command(const char *verb,const char *hex) {
+-    char m[64]; int k=snprintf(m,sizeof m,"%s%s",verb,hex);
++    char m[256]; int k=snprintf(m,sizeof m,"%s%s",verb,hex);
++    if(k>=(int)sizeof m) return ENAMETOOLONG;
+     return sysctlbyname("debug.pdx_hotload",NULL,NULL,m,(size_t)k) ? errno : 0;
+ }
+ #else
+@@ -21,6 +22,7 @@
+ }
+ static int hotload_command(const char *verb,const char *hex) {
+     if(!getenv("PDX_TEST_HOTLOAD")) return ENOENT;
++    if(!strcmp(verb,"flush:")) return 0; // the test tree has no overlay mount
+     char m[64]; int k=snprintf(m,sizeof m,"%s%s",verb,hex);
+     pthread_mutex_lock(&lock); int e=pdx_hot_command(&test_table,m,(unsigned)k); pthread_mutex_unlock(&lock);
+     return e;
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/device/hotpush.h hotd32/device/hotpush.h
+--- hotd31/device/hotpush.h	2026-12-27 08:06:24.582434500 +0800
++++ hotd32/device/hotpush.h	2026-12-27 12:42:24.262768500 +0800
+@@ -52,6 +52,28 @@
+     else if(!strncmp(path,HOT_BIN,strlen(HOT_BIN))) snprintf(dst,PATH_TEXT,"/usr/libexec/%s",path+strlen(HOT_BIN));
+     else snprintf(dst,PATH_TEXT,"%s",path);
+ }
++// The union mounts keep answering with the vnode of a replaced or removed file until the kernel is told to forget the name.
++// Then the name must lead to the file now at its place (the overlay passes the file number through), or no longer to the old one.
++typedef struct { char path[PATH_TEXT]; int error,ok; } HotSeen;
++static void hot_refresh(HotSeen *v,int dir,const char *leaf,const char *path,uint64_t old) {
++    char full[PATH_TEXT+PATH_MAX]; struct stat now,st;
++    hot_seen(v->path,path);
++    int overlay=strcmp(v->path,path)!=0,there=!fstatat(dir,leaf,&now,AT_SYMLINK_NOFOLLOW);
++#ifndef __APPLE__
++    overlay=0; strcpy(v->path,path); // the test tree has no overlay mount
++#endif
++    snprintf(full,sizeof full,"%s%s",lab_root,v->path);
++    v->error=0; v->ok=0;
++    for(int i=0;i<3 && !v->ok;i++) { // again only if a lookup that had already started put the old name back
++        if(overlay && (v->error=hotload_command("flush:",v->path))) break;
++        int seen=!lstat(full,&st);
++        v->ok=there ? seen && st.st_ino==now.st_ino && st.st_size==now.st_size : !seen || (uint64_t)st.st_ino!=old;
++    }
++}
++static void hot_seen_json(Out *o,const HotSeen *v) {
++    putf(o,",\"visible\":"); put_str(o,v->path);
++    putf(o,",\"visible_ok\":%s,\"flush_errno\":%d",v->ok ? "true" : "false",v->error);
++}
+ // SHA-256 of a regular file as text; 0 not there, -1 something else is in the way.
+ static int hot_digest(int dir,const char *leaf,void *buf,char hex[65],struct stat *st) {
+     unsigned char h[32];
+@@ -89,7 +111,7 @@
+ }
+ typedef struct { unsigned char want[32]; unsigned mode; int has_mode,force,register_it; } HotOptions;
+ static const char *hot_publish(Conn *s,Upload *u,const char *path,const HotOptions *h,HotEntry *e,Out *o) {
+-    char now_sha[65]="",new_sha[65],orig[272],seen[PATH_TEXT],cd[41]="",old_cd[41]=""; struct stat st; unsigned char raw[20];
++    char now_sha[65]="",new_sha[65],orig[272],cd[41]="",old_cd[41]=""; struct stat st={0}; HotSeen seen; unsigned char raw[20];
+     hex_text(new_sha,u->sha,32);
+     snprintf(orig,sizeof orig,"%s.orig",u->leaf);
+     const char *sign=macho_cdhash(u->fd,lseek(u->fd,0,SEEK_END),raw);
+@@ -131,8 +153,8 @@
+     close(u->fd); u->fd=-1;
+     fsync(u->dir);
+     if(track && old_cd[0] && strcmp(old_cd,cd) && !hot_shared(e,n,p,old_cd)) hotload_command("del:",old_cd);
+-    hot_seen(seen,path);
+-    putf(o,"{\"path\":"); put_str(o,path); putf(o,",\"visible\":"); put_str(o,seen);
++    hot_refresh(&seen,u->dir,u->leaf,path,there ? st.st_ino : 0);
++    putf(o,"{\"path\":"); put_str(o,path); hot_seen_json(o,&seen);
+     putf(o,",\"sha256\":\"%s\",\"macho\":%s,\"cdhash\":",new_sha,!sign || strcmp(sign,"not-macho") ? "true" : "false");
+     if(cd[0]) putf(o,"\"%s\"",cd); else putf(o,"null");
+     putf(o,",\"cdhash_reg\":%s,\"reason\":",reg ? "false" : "true");
+@@ -160,12 +182,12 @@
+     }
+     upload_drop(&u);
+ }
+-static const char *hot_undo(Conn *s,int dir,const char *path,const char *leaf,HotEntry *e,const char **action) {
+-    char orig[272],sha[65]="",gone[41]; struct stat st;
++static const char *hot_undo(Conn *s,int dir,const char *path,const char *leaf,HotEntry *e,const char **action,HotSeen *seen) {
++    char orig[272],sha[65]="",gone[41]; struct stat st={0},kept_st;
+     snprintf(orig,sizeof orig,"%s.orig",leaf);
+     unsigned n=hot_load(e);
+     HotEntry *p=hot_find(e,n,path);
+-    int kept=!fstatat(dir,orig,&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode);
++    int kept=!fstatat(dir,orig,&kept_st,AT_SYMLINK_NOFOLLOW) && S_ISREG(kept_st.st_mode);
+     int there=hot_digest(dir,leaf,s->data,sha,&st);
+     if(there<0) return "not-a-regular-file";
+     if(!p && !kept) return "not-overlaid";
+@@ -182,6 +204,7 @@
+         if(there && unlinkat(dir,leaf,0)) return why(errno);
+     }
+     fsync(dir);
++    hot_refresh(seen,dir,leaf,path,there ? st.st_ino : 0);
+     if(p) {
+         strcpy(gone,p->cdhash);
+         *p=e[--n]; // the record goes last: an interrupted revert can be repeated
+@@ -191,17 +214,17 @@
+     return NULL;
+ }
+ static void hot_revert(Conn *s,Args *a) {
+-    char path[PATH_TEXT],leaf[256]; const char *v=arg(a,"path"),*action="",*bad="no-memory";
++    char path[PATH_TEXT],leaf[256]; const char *v=arg(a,"path"),*action="",*bad="no-memory"; HotSeen seen={0};
+     if(!v || !path_clean(v,path) || !args_ok(a)) { reject(s,"bad-path"); return; }
+     if(!hot_target(path)) { reject(s,"path-not-allowed"); return; }
+     int dir=path_parent(path,leaf);
+     if(dir<0) { reject(s,why(errno)); return; }
+     HotEntry *e=calloc(HOT_MAX+1,sizeof *e);
+-    if(e) { pthread_mutex_lock(&hot_mu); bad=hot_undo(s,dir,path,leaf,e,&action); pthread_mutex_unlock(&hot_mu); }
++    if(e) { pthread_mutex_lock(&hot_mu); bad=hot_undo(s,dir,path,leaf,e,&action,&seen); pthread_mutex_unlock(&hot_mu); }
+     free(e); close(dir);
+     if(bad) { reject(s,bad); return; }
+     char text[PATH_TEXT*3]; Out o={text,0,sizeof text,0};
+-    putf(&o,"{\"path\":"); put_str(&o,path); putf(&o,",\"action\":\"%s\"}",action); send_out(s,OK,&o);
++    putf(&o,"{\"path\":"); put_str(&o,path); putf(&o,",\"action\":\"%s\"",action); hot_seen_json(&o,&seen); putf(&o,"}"); send_out(s,OK,&o);
+ }
+ 
+ typedef struct { Conn *s; Out o; const HotEntry *e; unsigned n,rows; const char *table; unsigned char *buf; int ok; } HotList;
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/device/v3.h hotd32/device/v3.h
+--- hotd31/device/v3.h	2026-12-27 08:06:24.584958400 +0800
++++ hotd32/device/v3.h	2026-12-27 12:43:37.051607100 +0800
+@@ -17,7 +17,7 @@
+     uint64_t caps=32767;
+     for(int op=SYSLOG;op<OP_END;op++) caps|=1ull<<(op-6);
+     rss_string(rss,getpid());
+-    putf(&o,"{\"version\":3,\"pid\":%ld,\"uptime\":%ld,\"rss\":%s,\"caps\":%" PRIu64 ",\"features\":[",(long)getpid(),(long)(now()-started),rss,caps);
++    putf(&o,"{\"version\":3,\"build\":\"3.2\",\"pid\":%ld,\"uptime\":%ld,\"rss\":%s,\"caps\":%" PRIu64 ",\"features\":[",(long)getpid(),(long)(now()-started),rss,caps);
+     for(unsigned i=0;i<sizeof names/sizeof *names;i++) putf(&o,"%s\"%s\"",i ? "," : "",names[i]);
+     putf(&o,"],\"streaming\":%s,\"hotload\":",atomic_load(&stream_on) ? "true" : "false"); hotload_json(&o); putf(&o,"}");
+     send_out(s,OK,&o);
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/host/hotctl.py hotd32/host/hotctl.py
+--- hotd31/host/hotctl.py	2026-12-27 08:06:24.653689700 +0800
++++ hotd32/host/hotctl.py	2026-12-27 12:42:24.262768500 +0800
+@@ -41,11 +41,26 @@
+     if not r['gone']:r=h.json(hot.PROC_KILL,name=name,sig='KILL',wait_ms=ms,all=1)
+     show(r)
+     return 0 if r['gone'] else 1
++def file_hash(h,path):
++    try:return h.json(hot.FS_STAT,path=path,sha=1).get('sha256')
++    except Refused as e:
++        if str(e)!='not-found':raise
++def visible_check(h,name,want,old):
++    """The name programs really use (/usr/lib, /usr/libexec), as the service reports it, must lead to the new contents. want=None: the
++    file is gone; a sealed system file of that name may show again, the removed one (old) may not. Red line and False if it does not."""
++    if not name:
++        print('visible name unknown: this service is older than v3.2, a replaced file may still be the old one',file=sys.stderr); return True
++    now=file_hash(h,name)
++    if now==want if want else now is None or now!=old:
++        print(f"visible {name} {now[:16] if now else 'not-found'} OK",file=sys.stderr); return True
++    print(f"\033[1;31mSTALE {name}: programs still get {now or 'not-found'}, expected {want or 'not-found'}. Nothing was restarted; do not trust tests of this file.\033[0m",file=sys.stderr)
++    return False
+ def do_push(h,a):
+     remote=remote_name(a.remote,a.local); n=a.local.stat().st_size
+     with a.local.open('rb') as f:
+         r=h.send(hot.HOTPUSH,f,n,hotlib.file_sha(a.local),path=remote,mode=a.mode,cdhash=int(not a.no_cdhash),force=int(a.force) or None)
+     show(r)
++    if not visible_check(h,r.get('visible'),r['sha256'],None):return 4
+     if not a.restart:return 0
+     if r['macho'] and not r['cdhash_reg'] and not a.force_restart:
+         print(f"not restarting {a.restart}: the kernel does not know this code hash ({r['reason']}), so the new code would be refused at load.\n"
+@@ -57,7 +72,10 @@
+     if a.all:names=[r['path'] for r in h.rows(hot.HOTLIST)[0]]
+     if not names:
+         print('nothing to revert',file=sys.stderr);return 0 if a.all else 2
+-    for name in names:show(h.json(hot.HOTREVERT,path=name))
++    good=True
++    for name in names:
++        old=file_hash(h,name); r=h.json(hot.HOTREVERT,path=name); show(r); good=visible_check(h,r.get('visible'),file_hash(h,name),old) and good
++    if not good:return 4
+     return restart(h,a.restart,a.wait_ms) if a.restart else 0
+ def do_hotlist(h,a):
+     rows,end=h.rows(hot.HOTLIST)
+@@ -70,6 +88,7 @@
+     t=time.perf_counter()
+     w,hh,step,data,hello=h.shot(a.step,'zbgra',a.probe,a.source)
+     if hello['blank']:print('warning: the picture is completely black. If the display is on, the binary lacks com.apple.QuartzCore.global-capture.',file=sys.stderr)
++    if not hello.get('settled',True):print('warning: the picture may be incomplete, the GPU did not finish in time',file=sys.stderr)
+     save(a.out,hotlib.png(w,hh,data,max(1,round(200/1.5/step)) if a.grid else None),True)
+     print(f'{a.out} {w}x{hh} step={step} {time.perf_counter()-t:.2f}s (touch = pixel x {1.5*step:g})')
+     if a.probe:show(hello)
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/build.sh hotd32/tests/build.sh
+--- hotd31/tests/build.sh	2026-12-27 08:07:57.571205700 +0800
++++ hotd32/tests/build.sh	2026-12-27 12:35:28.342457600 +0800
+@@ -1,8 +1,8 @@
+ #!/bin/bash
+ # Linux builds: service x3 sanitizer settings, stand-in frameworks, RUN stub
+ set -euo pipefail
+-W=${PDX_WORK_ROOT}/nm-heal8-perf-hotd31; S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd31; mkdir -p $W/bin; cd $W
+-C="clang-21 -Wall -Wextra -Werror"; rm -rf src; cp -r $S/device src; sed -i s#nm-hotd28-gsc2-offline#nm-heal8-perf-hotd31#g src/pdx-hotd.c  # LAB_BASE 只用于测试版
++W=${PDX_WORK_ROOT}/nm-heal8-perf-hotd32; S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd32; mkdir -p $W/bin; cd $W
++C="clang-21 -Wall -Wextra -Werror"; rm -rf src; cp -r $S/device src; sed -i s#nm-hotd28-gsc2-offline#nm-heal8-perf-hotd32#g src/pdx-hotd.c  # LAB_BASE 只用于测试版
+ T="$W/src/pdx-hotd.c -DPDX_FIXTURE -pthread -lz -lcrypto"
+ $C -O2 $T -o bin/hotd-O2 & a=$!
+ $C -O1 -g -fsanitize=address,undefined,leak -fno-sanitize-recover=undefined $T -o bin/hotd-asan & b=$!
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/fake_fw.c hotd32/tests/fake_fw.c
+--- hotd31/tests/fake_fw.c	2026-12-27 08:06:24.637858300 +0800
++++ hotd32/tests/fake_fw.c	2026-12-27 12:42:24.263764900 +0800
+@@ -1,6 +1,9 @@
+ // Linux stand-in for the iOS frameworks the helper loads. Exports the same names, so the device's own dlopen path runs unchanged
+ // under the sanitizers. Behaviour comes from the text file $PDX_FAKE_CTL, read before every picture:
+ //   anim | still N | blank | fail | hang | crash | noent      plus the scene file $PDX_FAKE_SCENE (gzip, 1096x2560 BGRA)
++//   late N | late still N: the same, but another process draws it after the call has returned: nothing for 3 ms, the top half in
++//   grey, then all of it in grey, then after 1 ms the real picture from the bottom up. Like the GPU of the phone, no lock waits for it.
++//   part N | the right quarter is never drawn.   never: nothing is drawn
+ // Picture n of a run is the scene rolled up by 8*n rows; its first 32x32 pixels hold 0xff000000|n.
+ #define _GNU_SOURCE
+ #include <pthread.h>
+@@ -9,6 +12,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
+ #include <zlib.h>
+ typedef struct { int kind,refs,number; char *text; const void *key[8],*value[8]; int n; unsigned w,h,row; uint32_t *px; int locked; } Obj;
+ enum { NUMBER=1, STRING, DICT, SURFACE, URL };
+@@ -30,18 +36,18 @@
+     if(!o || o->refs<1) abort();
+     if(--o->refs) return;
+     for(int i=0;i<o->n;i++) CFRelease(o->value[i]);
+-    free(o->text); free(o->px); free(o);
++    free(o->text); if(o->px) munmap(o->px,(size_t)o->h*o->row); free(o);
+ }
+ void *IOSurfaceCreate(const void *p) {
+     const Obj *d=p; int v[5]={0};
+     if(d->kind!=DICT || d->n!=5) abort();
+     for(int i=0;i<5;i++) v[(const int *)d->key[i]-names]=((const Obj *)d->value[i])->number;
+     if(v[2]!=4 || v[4]!=0x42475241 || v[3]<v[0]*4 || v[3]%64) return NULL;
+-    Obj *o=make(SURFACE); o->w=(unsigned)v[0]; o->h=(unsigned)v[1]; o->row=(unsigned)v[3]; o->px=calloc(o->h,o->row);
++    Obj *o=make(SURFACE); o->w=(unsigned)v[0]; o->h=(unsigned)v[1]; o->row=(unsigned)v[3]; o->px=mmap(NULL,(size_t)o->h*o->row,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+     return o;
+ }
+-int IOSurfaceLock(void *p,uint32_t opt,uint32_t *seed) { Obj *o=p; (void)seed; if(opt!=1 || o->locked) return -1; o->locked=1; return 0; }
+-int IOSurfaceUnlock(void *p,uint32_t opt,uint32_t *seed) { Obj *o=p; (void)seed; if(opt!=1 || !o->locked) abort(); o->locked=0; return 0; }
++int IOSurfaceLock(void *p,uint32_t opt,uint32_t *seed) { Obj *o=p; (void)seed; if(opt>1 || o->locked) return -1; o->locked=1+(opt==0); return 0; }
++int IOSurfaceUnlock(void *p,uint32_t opt,uint32_t *seed) { Obj *o=p; (void)seed; if(opt>1 || o->locked!=1+(opt==0)) abort(); o->locked=0; return 0; }
+ void *IOSurfaceGetBaseAddress(void *p) { Obj *o=p; if(!o->locked) abort(); return o->px; }
+ size_t IOSurfaceGetBytesPerRow(void *p) { return ((Obj *)p)->row; }
+ static const uint32_t *scene(void) {
+@@ -63,8 +69,29 @@
+     if(!strncmp(mode,"hang",4)) for(;;) pause();
+     if(!strncmp(mode,"crash",5)) _exit(139);
+     if(!strncmp(mode,"blank",5)) { memset(o->px,0,(size_t)o->h*o->row); return 1; }
+-    if(!strncmp(mode,"still",5)) n=(unsigned)atoi(mode+5);
++    if(!strncmp(mode,"never",5)) return 1;
++    char *m=mode; int late=!strncmp(m,"late",4),part=!strncmp(m,"part",4);
++    if(late) m+=5;
++    if(part) n=(unsigned)atoi(m+4);
++    if(!strncmp(m,"still",5)) n=(unsigned)atoi(m+5);
+     const uint32_t *src=scene();
++    if(late) {
++        signal(SIGCHLD,SIG_IGN);
++        pid_t k=fork();
++        if(k) return k>0;
++        usleep(3000);
++        for(unsigned half=1;half<3;half++) { for(size_t i=0;i<(size_t)o->h*o->row/8*half;i++) ((volatile uint32_t *)o->px)[i]=0xff808080u; usleep(500*half); }
++        for(unsigned r=o->h;r--;) {
++            uint32_t line[4096]; const uint32_t *from=src+(size_t)((r*2560/o->h+8*n)%2560)*1096;
++            for(unsigned c=0;c<o->w;c++) line[c]=r<32 && c<32 ? 0xff000000u|n : from[c*1096/o->w];
++            memcpy((char *)o->px+(size_t)r*o->row,line,o->w*4);
++        }
++        _exit(0);
++    }
++    if(part) {
++        for(unsigned r=0;r<o->h;r++) memcpy((char *)o->px+(size_t)r*o->row,src+(size_t)((r*2560/o->h+8*n)%2560)*1096,o->w*3);
++        return 1;
++    }
+     for(unsigned r=0;r<o->h;r++) {
+         uint32_t *dst=(uint32_t *)((char *)o->px+(size_t)r*o->row);
+         const uint32_t *from=src+(size_t)((r*2560/o->h+8*n)%2560)*1096;
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/hotcdh.sh hotd32/tests/hotcdh.sh
+--- hotd31/tests/hotcdh.sh	2026-12-27 08:06:24.895192500 +0800
++++ hotd32/tests/hotcdh.sh	2026-12-27 12:46:20.420638000 +0800
+@@ -1,2 +1,2 @@
+-S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd31; O=${PDX_WORK_ROOT}/nm-heal8-perf-hotd31/out; cd $S/tests
+-for k in "O2:" "asan:-fsanitize=address,undefined -fno-sanitize-recover=all" "tsan:-fsanitize=thread"; do (clang-21 -std=gnu17 -Wall -Wextra -Werror -O2 -g ${k#*:} -Istub -pthread hotcdh_test.c -o $O/hotcdh-${k%%:*} && $O/hotcdh-${k%%:*} | sed "s/^/${k%%:*}: /"; echo "${k%%:*} rc=${PIPESTATUS[0]}") & done; wait
++S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd32; O=${PDX_WORK_ROOT}/nm-heal8-perf-hotd32/out; cd $S/tests
++for k in "O2:" "asan:-fsanitize=address,undefined -fno-sanitize-recover=all" "tsan:-fsanitize=thread"; do (clang-21 -std=gnu17 -Wall -Wextra -Werror -O2 -g ${k#*:} -Istub -pthread hotcdh_test.c -o $O/hotcdh-${k%%:*} && $O/hotcdh-${k%%:*} | sed "s/^/${k%%:*}: /"; r=${PIPESTATUS[0]}; echo "${k%%:*} rc=$r"; exit $r) & p="$p $!"; done; r=0; for q in $p; do wait $q || r=1; done; exit $r
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/hotcdh_test.c hotd32/tests/hotcdh_test.c
+--- hotd31/tests/hotcdh_test.c	2026-12-27 08:06:24.622814400 +0800
++++ hotd32/tests/hotcdh_test.c	2026-12-27 12:46:20.421639300 +0800
+@@ -20,7 +20,36 @@
+ #define kauth_cred_get() 0
+ #define kauth_cred_issuser(x) ((void)(x),root)
+ #define PDX_HOT_ANCHOR 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20
++// Overlay stand-in: one name, a vnode with an I/O count; purge and recycle are counted and must happen under that count.
++struct vnode { int io,reg,purged,recycled; const char *fs; };
++typedef struct vnode *vnode_t;
++#define NULLVP ((vnode_t)0)
++#define MFSNAMELEN 15
++#define VNODE_LOOKUP_NOFOLLOW 1
++#define vfs_context_current() 0
++static struct vnode node; static const char *node_path; static int node_error,lookups;
++static int vnode_lookup(const char *p,int flags,vnode_t *v,int ctx) { (void)ctx; assert(flags==VNODE_LOOKUP_NOFOLLOW); lookups++; if(node_error) return node_error; if(!node_path || strcmp(p,node_path)) return ENOENT; node.io++; *v=&node; return 0; }
++static void vnode_put(vnode_t v) { assert(v->io-->0); }
++static void vnode_vfsname(vnode_t v,char *b) { strcpy(b,v->fs); }
++static int vnode_isreg(vnode_t v) { return v->reg; }
++static void cache_purge(vnode_t v) { assert(v->io==1); v->purged++; }
++static int vnode_recycle(vnode_t v) { assert(v->io==1); v->recycled++; return 0; }
+ #include "../kernel/PdxHotCdh.c"
++static int set(const char *s,size_t n);
++static void flush_checks(void) {
++    char s[400]="flush:/usr/lib/"; int n;
++    node=(struct vnode){0,1,0,0,"bindfs"}; node_path="/usr/lib/a.dylib";
++    assert(!set("flush:/usr/lib/a.dylib",22) && node.purged==1 && node.recycled==1 && !node.io);
++    assert(!set("flush:/usr/lib/a.dylib\n",24) && node.purged==2 && !node.io); // with the final zero and a newline
++    assert(!set("flush:/usr/lib/none",19) && node.purged==2);
++    node_path="/usr/libexec/t"; assert(!set("flush:/usr/libexec/t",20) && node.purged==3);
++    node.fs="apfs"; assert(!set("flush:/usr/libexec/t",20) && node.purged==3 && !node.io); // the sealed volume is never touched
++    node.fs="bindfs"; node.reg=0; assert(!set("flush:/usr/libexec/t",20) && node.purged==3 && node.recycled==3 && !node.io); // nor a directory
++    node_error=EACCES; assert(set("flush:/usr/libexec/t",20)==EACCES); node_error=0;
++    n=lookups; const char *bad[]={"flush:","flush:/","flush:/usr/lib","flush:/private/var/x","flush:usr/lib/x","flush:/System/x","FLUSH:/usr/lib/x"};
++    for(unsigned i=0;i<sizeof bad/sizeof *bad;i++) assert(set(bad[i],strlen(bad[i]))==EINVAL);
++    memset(s+15,'a',sizeof s-15); assert(!set(s,255) && set(s,256)==EINVAL && lookups==n+1);
++}
+ 
+ static int set(const char *s,size_t n) { struct sysctl_req r={0,0,s,n}; return pdx_hot_sysctl(0,0,0,&r); }
+ static const char *get(void) { static char b[PDX_HOTCDH_TEXT]; struct sysctl_req r={b,sizeof b,0,0}; assert(!pdx_hot_sysctl(0,0,0,&r)); return b; }
+@@ -50,7 +79,8 @@
+     assert(!set("clear\n",6) && !strcmp(get(),"slots=16 used=0\n")); hash(h,16); assert(!pdx_hot_lookup(h,a));
+     name(s," ADD ",33); assert(pdx_hot_ctl(s,o,sizeof o)>0 && !strncmp(o,"OK slots=16 used=1\n",19)); strcat(s,"\r\n"); s[1]='D'; s[2]='E'; s[3]='L'; assert(pdx_hot_ctl(s,o,sizeof o)>0 && !strcmp(o,"OK slots=16 used=0\n"));
+     pdx_hot_ctl(s,o,sizeof o); assert(!strncmp(o,"ERR HOTCDH errno=2\n",19)); pdx_hot_ctl(" CLEAR",o,sizeof o); assert(!strncmp(o,"OK",2)); pdx_hot_ctl("",o,sizeof o); assert(!strncmp(o,"ERR",3)); pdx_hot_ctl(" LISTX",o,sizeof o); assert(!strncmp(o,"ERR",3)); assert(!pdx_hot_ctl(" LIST",o,64));
++    flush_checks(); assert(!strcmp(get(),"slots=16 used=0\n"));
+     pthread_t t[4]; for(uintptr_t i=0;i<4;i++) assert(!pthread_create(&t[i],0,hammer,(void *)(i+1)));
+     for(int i=0;i<4;i++) pthread_join(t[i],0);
+-    puts("kernel table PASS"); return 0;
++    puts("kernel table, overlay flush PASS"); return 0;
+ }
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/lab.py hotd32/tests/lab.py
+--- hotd31/tests/lab.py	2026-12-27 08:06:24.907766800 +0800
++++ hotd32/tests/lab.py	2026-12-27 12:35:28.364998300 +0800
+@@ -2,7 +2,7 @@
+ import os, secrets, shutil, signal, subprocess as sp, sys, time
+ from pathlib import Path
+ HERE=Path(__file__).resolve().parent; TOP=HERE.parent
+-BASE=Path('${PDX_WORK_ROOT}/nm-heal8-perf-hotd31')
++BASE=Path('${PDX_WORK_ROOT}/nm-heal8-perf-hotd32')
+ sys.path.insert(0,str(TOP/'host')); sys.path.insert(0,str(TOP/'screen/host'))
+ os.environ['PDX_OFFLINE']='1'
+ import hotlib
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/legacy.sh hotd32/tests/legacy.sh
+--- hotd31/tests/legacy.sh	2026-12-27 08:06:24.895192500 +0800
++++ hotd32/tests/legacy.sh	2026-12-27 12:35:28.377051700 +0800
+@@ -2,7 +2,7 @@
+ # The existing v2 and SYSLOG test suites against the v3 service. Unchanged except for directories and the PING version.
+ # e2e.py runs with the ORIGINAL nm-daily-g client, so it also proves that an old PC tool still works.
+ set -uo pipefail
+-W=${PDX_WORK_ROOT}/nm-heal8-perf-hotd31; D=${PDX_RUNS_DIR}; S=$D/nm-hotd28-gsc2-offline
++W=${PDX_WORK_ROOT}/nm-heal8-perf-hotd32; D=${PDX_RUNS_DIR}; S=$D/nm-hotd28-gsc2-offline
+ export PYTHONDONTWRITEBYTECODE=1 LC_ALL=C.UTF-8 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 TSAN_OPTIONS=halt_on_error=1:atexit_sleep_ms=0
+ one() { # kind suite
+     local r=$W/legacy/$1-$2 rc; rm -rf "$r"; mkdir -p $r/{build,tests,host,tmp,logs}; chmod 700 $r; cp $W/bin/hotd-$1 $r/build/$1
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/planted.py hotd32/tests/planted.py
+--- hotd31/tests/planted.py	2026-12-27 08:06:24.908762800 +0800
++++ hotd32/tests/planted.py	2026-12-27 12:46:43.127483900 +0800
+@@ -4,6 +4,7 @@
+ sys.path.insert(0,str(Path(__file__).resolve().parent))
+ from lab import Lab, TOP, BASE
+ P=BASE/'planted'; shutil.rmtree(P,ignore_errors=True); shutil.copytree(TOP/'device',P)
++f=P/'pdx-hotd.c'; f.write_text(f.read_text().replace('nm-hotd28-gsc2-offline',BASE.name)) # the directory a test build accepts, as in build.sh
+ main,helper=(P/'pdx-hotd.c').read_text(),(P/'helper.h').read_text()
+ MARK='    if(op==PING && !s->n) { ping(s); return; }\n'; HELP='static int helper_main(int argc,char **argv) {\n'; assert main.count(MARK)==1 and helper.count(HELP)==1
+ SAN={'asan':['-O1','-g','-fsanitize=address,undefined,leak','-fno-sanitize-recover=undefined'],'tsan':['-O1','-g','-fsanitize=thread']}
+@@ -11,7 +12,7 @@
+        ('undefined','asan','main','volatile int z=2147483647; z=z+1;','signed integer overflow'),('race','tsan','main','static int z; for(int i=0;i<2000;i++) { z++; __asm__ volatile("":::"memory"); }','data race'),
+        ('helper','asan','helper','volatile char *z=malloc(8); z[9]=1; free((void *)z);','heap-buffer-overflow')]
+ def build(c):
+-    n,k,where,bug,_=c; d=P/n; shutil.copytree(TOP/'device',d)
++    n,k,where,bug,_=c; d=P/n; shutil.copytree(TOP/'device',d); (d/'pdx-hotd.c').write_text(main)
+     f,t,m=(d/'pdx-hotd.c',main,MARK) if where=='main' else (d/'helper.h',helper,HELP); f.write_text(t.replace(m,m+'    { '+bug+' }\n' if where=='helper' else '    { '+bug+' }\n'+m))
+     sp.run(['clang-21','-w',*SAN[k],str(d/'pdx-hotd.c'),'-DPDX_FIXTURE','-pthread','-lz','-lcrypto','-o',str(BASE/'bin'/('hotd-planted-'+n))],check=True)
+ ts=[threading.Thread(target=build,args=(c,)) for c in CASES]; [t.start() for t in ts]; [t.join() for t in ts]
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/run.sh hotd32/tests/run.sh
+--- hotd31/tests/run.sh	2026-12-27 08:06:24.905765100 +0800
++++ hotd32/tests/run.sh	2026-12-27 12:42:24.717993700 +0800
+@@ -1,13 +1,13 @@
+ #!/bin/bash
+ # run.sh: full Linux regression on private loopback ports. Builds O2, ASan+UBSan+LSan and TSan, then runs the parts side by side.
+ # run.sh new|app|old|e2e|control   (parts of one or two minutes; no argument runs all; ONLY=system adds one group first)
+-S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd31; cd ${PDX_WORK_ROOT}/nm-heal8-perf-hotd31; mkdir -p out legacy labs; export PYTHONDONTWRITEBYTECODE=1
++S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd32; cd ${PDX_WORK_ROOT}/nm-heal8-perf-hotd32; mkdir -p out legacy labs; export PYTHONDONTWRITEBYTECODE=1
+ rm -f out/failed; bash $S/tests/build.sh || exit 1
+ job() { n=$1; shift; timeout 280 "$@" > out/$n.txt 2>&1; r=$?; cp out/$n.txt $S/logs/linux/$n.txt; [ $r = 0 ] || echo $n >> out/failed; echo "rc=$r $n: $(tail -1 out/$n.txt | cut -c1-200)"; }
+ mkdir -p $S/logs/linux; P="python3 -u"; K="O2 asan tsan"
+ [ -z "$ONLY" ] || { for k in $K; do job v3-$k-$ONLY $P $S/tests/test_v3.py $k $ONLY & done; wait; }
+ for part in ${@:-new app old e2e control}; do case $part in
+- new) for g in "wire runs system hot" "screen files" "crowd idle"; do for k in $K; do for x in $g; do job v3-$k-$x $P $S/tests/test_v3.py $k $x & done; done; wait; done;;
++ new) for g in "wire runs system hot" "screen files" "crowd idle" late; do for k in $K; do for x in $g; do job v3-$k-$x $P $S/tests/test_v3.py $k $x & done; done; wait; done;;
+  app) for k in $K; do job mux-$k $P $S/tests/test_mux.py $k & done; wait; for k in $K; do job screen28-$k $P $S/tests/test_screen28.py $k & done; wait; for k in $K; do job cli-$k $P $S/tests/test_cli.py $k & done; wait;;
+  old) for s in idle app_tests regress; do for k in $K; do job old-$s-$k env N=40 bash $S/tests/legacy.sh $k:$s & done; wait; done;;
+  e2e) for k in $K; do job old-e2e-$k env N=40 bash $S/tests/legacy.sh $k:e2e; done;; # one at a time: it measures disk commit times
+Only in hotd32/tests/stub/sys: mount.h
+Only in hotd32/tests/stub/sys: vnode.h
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/test_cli.py hotd32/tests/test_cli.py
+--- hotd31/tests/test_cli.py	2026-12-27 08:06:24.908762800 +0800
++++ hotd32/tests/test_cli.py	2026-12-27 12:42:24.599695900 +0800
+@@ -15,7 +15,7 @@
+     assert J('ping')['version']==3 and 'cpu busy' in ctl('telem') and json.loads(ctl('telem','--json'))['hotload']['enabled']
+     lab.mode('still 4'); ctl('shot','a.png'); assert pixels((W/'a.png').read_bytes())==(548,1280,expect(4,2)); ctl('shot','b.png','--step','4','--grid','--probe')
+     g=pixels((W/'b.png').read_bytes())[2]; assert g[:4]==b'\xff\0\xff\xff' and g[274*4*1:274*4+4]==b'\xff\xff\0\xff' and g[4*(274+34):4*(274+34)+3]==expect(4,4)[4*(274+34):4*(274+34)+3],g[:8]
+-    lab.mode('blank'); ctl('shot','c.png',err='completely black'); lab.mode('anim')
++    lab.mode('never'); ctl('shot','n.png',err='may be incomplete'); lab.mode('blank'); ctl('shot','c.png',err='completely black'); lab.mode('anim')
+     s=J('stream','--secs','1','--fps','60','--verify','--step','4','--out','s.gsc2'); assert s['frames']>5 and s['verified'] and (W/'s.gsc2').stat().st_size==s['bytes']
+     s=J('stream','--frames','30','--fps','60'); print('stream',s)
+     TOOL='demo-'+kind.lower(); tool=W/TOOL; tool.write_bytes((BASE/'bin/stub').read_bytes()); tool.chmod(0o755); m,cd=macho(b'cli'); (W/'x.dylib').write_bytes(m); (W/'old').write_bytes(b'old'); (W/'raw.dylib').write_bytes(macho(b'n',sign=False)[0])
+@@ -41,6 +41,14 @@
+     assert 'fixture' in ctl('syslog','--fixture','--secs','1','--show-limit','3'); (lab.root/'lab-sysctl/kern.maxfiles').write_text('5'); assert J('sysctl','kern.maxfiles','6')=={'name':'kern.maxfiles','type':'number','size':1,'private':False,'value':6,'before':5} and J('sysctl','kern.maxfiles')['value']==6
+     assert 'exit=0' in ctl('run','iris_enc_test','ok'); ctl('run','--timeout','1','iris_enc_test','closed-sleep',code=1); ctl('bench','--mb','8')
+     r=sp.run([sys.executable,'-B',str(TOP/'host/hotctl.py'),'--auto-key','ping'],capture_output=True,text=True); assert r.returncode==1 and 'must not be touched' in r.stderr,r
++    import hotctl, io, contextlib # the check behind push and revert, with a service whose visible name is stale
++    class Stale:
++        def __init__(self,now):self.now=now
++        def json(self,op,**k):
++            if self.now is None:raise hotctl.Refused('not-found')
++            return {'sha256':self.now}
++    for now,want,old,good in (('b','b',None,1),('a','b',None,0),(None,'b',None,0),(None,None,'a',1),('a',None,'a',0),('sys',None,'a',1)):
++        with contextlib.redirect_stderr(io.StringIO()) as e:assert hotctl.visible_check(Stale(now),'/usr/lib/x',want,old)==bool(good) and ('STALE' in e.getvalue())!=bool(good)
+     names=set(sp.run([sys.executable,'-B',str(TOP/'host/hotctl.py'),'-h'],capture_output=True,text=True).stdout.split('{')[1].split('}')[0].split(',')); assert names==ran,names^ran
+     r=sp.run([sys.executable,'-B',str(TOP/'host/syslog28.py'),'1',str(W/'sl'),'demo','--tcp-direct',lab.tcp],input=lab.key,capture_output=True); assert r.returncode and b'unexpected SYSLOG source' in r.stderr # the phone source is required there; app_tests covers the good case
+     print(len(ran),'subcommands PASS',kind)
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/test_patches.py hotd32/tests/test_patches.py
+--- hotd31/tests/test_patches.py	2026-12-27 08:06:24.909764300 +0800
++++ hotd32/tests/test_patches.py	2026-12-27 12:35:28.404492600 +0800
+@@ -56,7 +56,7 @@
+     print('02: 27027 answer kept unchanged; old retry when 27028 fails or is black; --via 27027 never uses 27028')
+     phone.stdin.write('quit\n'); phone.stdin.close(); assert phone.stdout.read().strip()=='clean' and phone.wait(20)==0
+     # ---- 03: stand-ins for the kernel build and for pack_and_verify.py show the exact command lines
+-    seed='${PDX_RUNS_DIR}/nm-persist-dpu4-g/seed48/scratch-data-skip-setup-zh.img'; lab='${PDX_WORK_ROOT}/nm-heal8-perf-hotd31/p03'
++    seed='${PDX_RUNS_DIR}/nm-persist-dpu4-g/seed48/scratch-data-skip-setup-zh.img'; lab='${PDX_WORK_ROOT}/nm-heal8-perf-hotd32/p03'
+     text=(tmp/'bin/build_and_pack.sh').read_text(encoding='utf-8'); text2=text.replace('tools/pack_and_verify.py',lab+'/pack.py').replace('LOGS="${PDX_RUNS_DIR}/$RUN/logs"',f'LOGS="{lab}/logs"'); assert text2.count(lab)==2
+     (tmp/'b.sh').write_bytes(text2.encode()); (tmp/'pack.py').write_text('import sys;print("PACK",*sys.argv[1:])'); (tmp/'build.py').write_text('import sys;print("BUILD")')
+     r=wsl('bash','-c',f'rm -rf {lab}; mkdir -p {lab}/k/stage3; cd {lab}; cp {W(tmp)}/b.sh {W(tmp)}/pack.py .; cp {W(tmp)}/build.py k/build-clean-stage3-kernel.py; touch add trust; bash -n b.sh && ls -L {seed}'); assert r.returncode==0,r.stderr
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tests/test_v3.py hotd32/tests/test_v3.py
+--- hotd31/tests/test_v3.py	2026-12-27 08:09:18.708901200 +0800
++++ hotd32/tests/test_v3.py	2026-12-27 12:43:03.953333400 +0800
+@@ -172,6 +172,25 @@
+     settle(lab)
+     assert len(os.listdir(f'/proc/{lab.p.pid}/fd'))<=14,os.listdir(f'/proc/{lab.p.pid}/fd')
+ 
++def late(lab):
++    # drawn by another process after the call has returned, first incomplete: neither a picture nor a stream may show that
++    h=lab.client(); n=20 if KIND=='O2' else 8
++    for step in (1,2,4):
++        lab.mode('late still 5'); want=expect(5,step)
++        for i in range(n):
++            data,hello=h.shot(step)[3:]; assert data==want and hello['settled'] and hello['settle_us']>4000,(step,i,hello)
++    lab.mode('late still 3'); want=expect(3,2); base=None; sizes=[]; g=h.stream(2,30)
++    for _,p in zip(range(3*n),g):base=codec.decode(p,base); sizes.append(len(p)); assert codec.flatten(base[2],2)==want,len(sizes)
++    g.close(); assert set(sizes[1:])=={36},sizes; settle(lab)
++    lab.mode('late'); base=None; g=h.stream(4,30)
++    for i,p in zip(range(2*n),g):base=codec.decode(p,base); assert codec.flatten(base[2],4)==expect(i,4),i
++    g.close(); settle(lab)
++    # a surface that is never or not completely drawn: reported after two tries, no marker in the picture, streams go on
++    for mode in ('never','part 5'):
++        lab.mode(mode); t=time.time(); data,hello=h.shot(1,'bgra')[3:]; t=time.time()-t
++        assert not hello['settled'] and .4<t<3 and {v&0xffffff for y in range(0,2560) for v in memoryview(data).cast('I')[y*1096+(822 if mode!='never' else 0):(y+1)*1096]}=={0},(mode,t,hello)
++        g=h.stream(4,30); next(g); t=time.time(); [next(g) for _ in range(20)]; t=time.time()-t; g.close(); settle(lab); assert t<3,t
++    say(f'late drawing: {3*n} pictures and {5*n} stream frames complete, 36-byte still pictures; undrawn surface reported PASS')
+ def macho(text,kind=2,damage=False,sign=True,cpu=0x0100000c,alternate=False):
+     """Smallest signed thin Mach-O: header, LC_CODE_SIGNATURE, contents."""
+     size=(32+16+len(text)+15)&~15; code=bytearray(size)
+@@ -198,7 +217,7 @@
+     h=lab.client(); lib=lab.root/'private/var/ngpu/display-lib'; f=lib/'a.dylib'
+     f.write_bytes(b'original'); os.chmod(f,0o744)
+     a,ha=macho(b'version A'); b,hb=macho(b'version B'*2000); slots=lambda:h.ping()['hotload']['used']
+-    r=push(h,'lib:a.dylib',a); assert r['cdhash']==ha and r['cdhash_reg'] and r['orig'] and not r['new'] and r['visible']=='/usr/lib/a.dylib' and slots()==1,r
++    r=push(h,'lib:a.dylib',a); assert r['cdhash']==ha and r['cdhash_reg'] and r['orig'] and not r['new'] and r['visible']==r['path'] and r['visible_ok'] and r['flush_errno']==0 and slots()==1,r
+     assert f.read_bytes()==a and (lib/'a.dylib.orig').read_bytes()==b'original' and f.stat().st_mode&0o777==0o744
+     r=push(h,'lib:a.dylib',b,mode='755'); assert r['cdhash']==hb and slots()==1 and f.stat().st_mode&0o777==0o755 and (lib/'a.dylib.orig').read_bytes()==b'original'
+     r=push(h,'lib:a.dylib',b); assert r['unchanged'] and slots()==1
+@@ -394,7 +413,7 @@
+     except (OSError,EOFError,ValueError):pass
+     assert lab.p.wait(5)==0; gone(kid); t=time.time()-t; assert t<1+SLOW; off.unlink(); lab.p.stdout.close(); lab.start(); say(f'idle: off switch ends the service at the next connection, and a running screen stream in {t:.2f} s PASS')
+ 
+-GROUPS=dict(wire=wire,runs=runs,screen=screen,hot=hotp,files=files,system=system,crowd=crowd,idle=idle)
++GROUPS=dict(late=late,wire=wire,runs=runs,screen=screen,hot=hotp,files=files,system=system,crowd=crowd,idle=idle)
+ if __name__=='__main__':
+     for name in sys.argv[2:] or GROUPS:
+         t=time.time()
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tools/audit.sh hotd32/tools/audit.sh
+--- hotd31/tools/audit.sh	2026-12-27 08:06:24.894192300 +0800
++++ hotd32/tools/audit.sh	2026-12-27 12:35:28.421535900 +0800
+@@ -1,4 +1,4 @@
+-S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd31; export PYTHONDONTWRITEBYTECODE=1
++S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd32; export PYTHONDONTWRITEBYTECODE=1
+ (python3 $S/tests/dsc_audit.py $S/device/pdx-hotd > $S/logs/dsc-imports.txt 2>&1; echo rc=$? >> $S/logs/dsc-imports.txt) &
+ (python3 $S/tests/dsc_symbols.py > $S/logs/dsc-runtime.txt 2>&1; echo rc=$? >> $S/logs/dsc-runtime.txt) & wait
+ tail -3 $S/logs/dsc-imports.txt | cut -c1-300; tail -16 $S/logs/dsc-runtime.txt | cut -c1-300
+diff -ru '--exclude=logs' '--exclude=pdx-hotd' '--exclude=pdx-hotd.v3' '--exclude=patches' '--exclude=kernel' '--exclude=work' hotd31/tools/sign.sh hotd32/tools/sign.sh
+--- hotd31/tools/sign.sh	2026-12-27 08:06:24.894192300 +0800
++++ hotd32/tools/sign.sh	2026-12-27 12:43:37.138236600 +0800
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ # sign.sh: builds device/pdx-hotd for the phone (arm64e), signs it ad hoc with embedded XML and DER entitlements, and checks the result.
+ set -e
+-S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd31; B=${PDX_WORK_ROOT}/nm-heal8-perf-hotd31/ios; C=${PDX_CLEAN_ROOT}/out/metal-addon-build
++S=${PDX_RUNS_DIR}/nm-heal8-perf-hotd28/hotd32; B=${PDX_WORK_ROOT}/nm-heal8-perf-hotd32/ios; C=${PDX_CLEAN_ROOT}/out/metal-addon-build
+ rm -rf $B; mkdir -p $B $S/logs; cd $S/device
+ export PYTHONDONTWRITEBYTECODE=1 PATH=/usr/lib/llvm-21/bin:$PATH
+ $C/bin/clang-apple -target arm64e-apple-ios27.0 -isysroot $C/sdk/iOS-SDKs/iPhoneOS27.0.sdk -O2 -Wall -Wextra -Werror -Wno-fuse-ld-path pdx-hotd.c -Wl,-adhoc_codesign -lz -o $B/unsigned 2>$B/compile.log || { cat $B/compile.log; exit 1; }
